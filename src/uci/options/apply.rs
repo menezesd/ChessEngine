@@ -245,41 +245,53 @@ impl UciOptions {
         true
     }
 
-    fn apply_search_option(normalized: &str, value: Option<&str>, state: &mut SearchState) -> bool {
+    fn apply_search_option(normalized: &str, value: Option<&str>, state: &mut SearchState) {
+        #[cfg(feature = "full_endgames")]
+        if normalized == "usefullendgames" {
+            if let Some(enabled) = Self::parsed_bool(value) {
+                if enabled != state.use_full_endgames {
+                    state.use_full_endgames = enabled;
+                    state.clear_evaluation_cache();
+                }
+            }
+            return;
+        }
+
+        let mut params = state.params().clone();
         match normalized {
             "rfpmargin" => Self::assign_parsed_clamped(
-                &mut state.params_mut().rfp_margin,
+                &mut params.rfp_margin,
                 value,
                 RFP_MARGIN_MIN,
                 RFP_MARGIN_MAX,
             ),
             "nullmovereduction" => Self::assign_parsed_clamped(
-                &mut state.params_mut().null_reduction,
+                &mut params.null_reduction,
                 value,
                 NULL_REDUCTION_MIN,
                 NULL_REDUCTION_MAX,
             ),
             "futilitymargin" => Self::assign_parsed_clamped(
-                &mut state.params_mut().futility_margin,
+                &mut params.futility_margin,
                 value,
                 FUTILITY_MARGIN_MIN,
                 FUTILITY_MARGIN_MAX,
             ),
             "iirmindepth" => Self::assign_parsed_clamped(
-                &mut state.params_mut().iir_min_depth,
+                &mut params.iir_min_depth,
                 value,
                 IIR_MIN_DEPTH_MIN,
                 IIR_MIN_DEPTH_MAX,
             ),
             "lmrmindepth" => Self::assign_parsed_clamped(
-                &mut state.params_mut().lmr_min_depth,
+                &mut params.lmr_min_depth,
                 value,
                 LMR_MIN_DEPTH_MIN,
                 LMR_MIN_DEPTH_MAX,
             ),
-            _ => return false,
+            _ => return,
         }
-        true
+        state.set_params(params);
     }
 
     pub fn apply_setoption(

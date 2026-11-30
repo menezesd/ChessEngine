@@ -77,3 +77,25 @@ fn test_all_perft_positions() {
         }
     }
 }
+
+#[test]
+fn perft_preserves_played_repetitions() {
+    let mut board = Board::new();
+    let mut hashes = vec![board.hash()];
+    for mv in ["g1f3", "g8f6", "f3g1", "f6g8"].into_iter().cycle().take(8) {
+        board.make_move_uci(mv).unwrap();
+        hashes.push(board.hash());
+    }
+    let counts: Vec<_> = hashes
+        .iter()
+        .map(|&hash| board.repetition_counts.get(hash))
+        .collect();
+    let fen = board.to_fen();
+    assert!(board.is_draw());
+    assert_eq!(board.perft(3), 8_902);
+    assert_eq!(board.to_fen(), fen);
+    assert_eq!(board.hash(), hashes[0]);
+    for (hash, count) in hashes.into_iter().zip(counts) {
+        assert_eq!(board.repetition_counts.get(hash), count);
+    }
+}

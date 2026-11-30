@@ -369,11 +369,12 @@ class ImprovedChessDataset(Dataset):
 
     @staticmethod
     def _group_key(fen: str, white_to_move: bool) -> int:
-        # Counters and rights are absent from the NNUE inputs. Group a board
-        # with its horizontal mirror even if both appear in the source data.
-        board = fen.split(maxsplit=1)[0]
-        mirrored = "/".join(rank[::-1] for rank in board.split("/"))
-        key = min(board, mirrored) + (" w" if white_to_move else " b")
+        # Normalize colors to the side to move, then group the file mirror.
+        # Counters and rights are absent from the NNUE inputs.
+        ranks = fen.split(maxsplit=1)[0].split("/")
+        if not white_to_move:
+            ranks = [rank.swapcase() for rank in reversed(ranks)]
+        key = min("/".join(ranks), "/".join(rank[::-1] for rank in ranks))
         return int.from_bytes(blake2b(key.encode(), digest_size=8).digest(), "little")
 
     def _scale_eval_target(self, eval_score: float) -> float:

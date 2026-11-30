@@ -1,7 +1,7 @@
 //! Property-based tests using proptest.
 
 use crate::board::search::{HistoryTable, KillerTable};
-use crate::board::{Board, Move, Piece, Square, UnmakeInfo, EMPTY_MOVE};
+use crate::board::{Board, Color, Move, Piece, Square, UnmakeInfo, EMPTY_MOVE};
 use proptest::prelude::*;
 
 /// Strategy to generate a random legal move sequence length
@@ -361,9 +361,9 @@ proptest! {
             let expected: Vec<_> = moves.iter().copied().filter(|mv| mv.is_tactical()).collect();
             let tactical = board.generate_tactical_moves();
             prop_assert_eq!(tactical.as_slice(), expected.as_slice(), "{}", board.to_fen());
-            for &mv in tactical.iter().filter(|mv| mv.is_capture() && !mv.is_promotion()) {
+            for &mv in moves.iter().filter(|mv| !mv.is_castling() && !mv.is_promotion()) {
                 let (_, piece) = board.piece_at(mv.from()).unwrap();
-                let predicted = board.capture_gives_check(mv, piece);
+                let predicted = board.ordinary_move_gives_check(mv, piece);
                 let undo = board.make_move(mv);
                 let actual = board.is_in_check(board.side_to_move());
                 board.unmake_move(mv, undo);
@@ -485,10 +485,10 @@ proptest! {
         );
 
         for _ in 0..num_updates {
-            table.update(&mv, depth);
+            table.update(&mv, Color::White, depth);
         }
 
-        prop_assert!(table.score(&mv) >= 0,
+        prop_assert!(table.score(&mv, Color::White) >= 0,
             "History score should be non-negative");
     }
 
@@ -505,11 +505,11 @@ proptest! {
         );
 
         // Update with significant depth
-        table.update(&mv, 5);
-        let before = table.score(&mv);
+        table.update(&mv, Color::White, 5);
+        let before = table.score(&mv, Color::White);
 
         table.decay();
-        let after = table.score(&mv);
+        let after = table.score(&mv, Color::White);
 
         prop_assert!(after <= before,
             "Decay should reduce or maintain score: before={}, after={}", before, after);

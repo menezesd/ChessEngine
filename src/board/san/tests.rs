@@ -127,6 +127,15 @@ fn test_disambiguation() {
 }
 
 #[test]
+fn a_pinned_alternative_does_not_disambiguate_a_san_move() {
+    let mut board = Board::from_fen("4r2k/8/8/8/8/8/R3R3/4K3 w - - 0 1");
+    let mv = board.parse_move("a2d2").unwrap();
+    assert_eq!(board.move_to_san(&mv), "Rd2");
+    assert_eq!(board.parse_san("Rd2"), Ok(mv));
+    assert!(board.parse_san("Red2").is_err());
+}
+
+#[test]
 fn test_check() {
     let mut board = Board::from_fen("4k3/8/8/8/8/8/8/4K2R w K - 0 1");
 

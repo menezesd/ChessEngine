@@ -18,13 +18,12 @@ const MATE_SCORE_BASE: i32 = 100_000;
 pub(super) fn format_search_info(
     board: &Board,
     info: &SearchIterationInfo,
-    ponder_move: Option<Move>,
+    ponder_prefix: Option<&str>,
 ) -> String {
     let mut position = board.clone();
     let mut pv = Vec::new();
-    if let Some(mv) = ponder_move {
-        pv.push(position.move_to_san(&mv));
-        position.make_move(mv);
+    if let Some(prefix) = ponder_prefix {
+        pv.push(prefix.to_owned());
     }
     for text in info.pv.split_whitespace() {
         let Ok(mv) = position.parse_move(text) else {

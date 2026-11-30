@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use crate::board::DEFAULT_TT_MB;
 use crate::engine::EngineController;
-use crate::eval_math::{blended_eval, scaled_eval};
+use crate::eval_math::scaled_eval;
 use crate::uci::command::{parse_uci_command, UciCommand};
 use crate::uci::options::{UciOptionAction, UciOptions};
-use crate::uci::parse_position_tokens;
 use crate::uci::print::print_perft_info;
 use crate::uci::report::print_ready;
+use crate::uci::{apply_position_moves, parse_position_tokens};
 
 use output::default_info_callback;
 
@@ -36,18 +36,26 @@ pub(super) struct UciSession {
     pub(in crate::uci::session) engine: EngineController,
     pub(in crate::uci::session) options: UciOptions,
     debug: bool,
+    advertisement: String,
+    position_with_moves: String,
 }
 
 impl UciSession {
     fn new(default_tt_mb: usize) -> Self {
         let mut options = UciOptions::new(default_tt_mb);
         let mut engine = EngineController::new(options.hash_mb);
-        options.use_nnue = engine.search_state().lock().tables.nnue.is_some();
+        let advertisement = {
+            let state = engine.search_state().lock();
+            options.use_nnue = state.tables.nnue.is_some();
+            options.advertisement(&state)
+        };
         engine.set_info_callback(Some(default_info_callback()));
         UciSession {
             engine,
             options,
             debug: false,
+            advertisement,
+            position_with_moves: String::new(),
         }
     }
 
@@ -58,8 +66,12 @@ impl UciSession {
         if name.eq_ignore_ascii_case("SyzygyPath") {
             if let Some(path) = value {
                 let path = if path == "<empty>" { "" } else { path };
-                match self.engine.search_state().lock().set_syzygy_path(path) {
-                    Ok(()) => path.clone_into(&mut self.options.syzygy_path),
+                let mut state = self.engine.search_state().lock();
+                match state.set_syzygy_path(path) {
+                    Ok(()) => {
+                        path.clone_into(&mut self.options.syzygy_path);
+                        self.advertisement = self.options.advertisement(&state);
+                    }
                     Err(error) => println!("info string SyzygyPath: {error}"),
                 }
             }
@@ -68,7 +80,9 @@ impl UciSession {
 
         let action = {
             let mut state = self.engine.search_state().lock();
-            self.options.apply_setoption(name, value, &mut state)
+            let action = self.options.apply_setoption(name, value, &mut state);
+            self.advertisement = self.options.advertisement(&state);
+            action
         };
         if let Some(action) = action {
             self.apply_option_action(action);
@@ -86,10 +100,31 @@ impl UciSession {
         }
     }
 
-    fn handle_position(&mut self, line: &str) {
-        let parts = line.split_whitespace().skip(1);
-        if let Err(error) = parse_position_tokens(self.engine.board_mut(), parts) {
-            eprintln!("Error: {error}");
+    fn handle_position(&mut self, line: String) {
+        // A GUI often resends the entire history with one or two new moves.
+        // Reuse a validated prefix on a copy so a bad suffix changes nothing.
+        let extension = line
+            .strip_prefix(self.position_with_moves.as_str())
+            .filter(|tail| {
+                !self.position_with_moves.is_empty()
+                    && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            });
+        let parsed = if let Some(tail) = extension {
+            let mut board = self.engine.board().clone();
+            apply_position_moves(&mut board, tail.split_whitespace()).map(|()| board)
+        } else {
+            parse_position_tokens(line.split_whitespace().skip(1))
+        };
+        match parsed {
+            Ok(board) => {
+                self.engine.set_board(board);
+                if line.split_whitespace().any(|token| token == "moves") {
+                    self.position_with_moves = line;
+                } else {
+                    self.position_with_moves.clear();
+                }
+            }
+            Err(error) => eprintln!("Error: {error}"),
         }
     }
 
@@ -104,32 +139,21 @@ impl UciSession {
         // Non-blocking: a running search holds the state lock for its full
         // duration, and blocking here would freeze the protocol loop.
         let ran = self.engine.try_with_search_state_ref(|state| {
-            let nnue = state.tables.nnue.as_ref().map(|network| {
-                scaled_eval(
-                    self.engine.board().evaluate_nnue(network),
-                    state.nnue_eval_scale,
-                )
-            });
+            let board = self.engine.board();
+            let raw_nnue = state.tables.nnue.as_ref().map(|network| board.evaluate_nnue(network));
+            let nnue = raw_nnue.map(|score| scaled_eval(score, state.nnue_eval_scale));
             let blend = state.nnue_hce_blend;
             let needs_hce = nnue.is_none() || blend < 100 || !state.static_eval_options.nnue_pure;
-            let hce = needs_hce.then(|| {
-                if state.hce_options.use_full {
-                    if state.hce_options.use_tuned {
-                        self.engine.board().evaluate_tuned_hce()
-                    } else {
-                        self.engine.board().evaluate()
-                    }
-                } else {
-                    self.engine.board().evaluate_simple()
-                }
-            });
-            let blended = match (nnue, hce) {
-                (Some(nnue_eval), Some(hce_eval)) => blended_eval(nnue_eval, hce_eval, blend),
-                (Some(nnue_eval), None) => nnue_eval,
-                (None, Some(hce_eval)) => hce_eval,
-                (None, None) => 0,
+            let hce = needs_hce.then(|| state.hce_eval(board, state.hce_options.use_full));
+            let blended = state.evaluate_main_with_hce(
+                || hce.expect("this blend needs the reported HCE score"),
+                |_| raw_nnue.expect("the active network was evaluated for this report"),
+            );
+            let static_score = if state.uses_main_evaluator_for_pruning() {
+                blended
+            } else {
+                state.evaluate_static_position(board)
             };
-            let static_score = state.evaluate_static_position(self.engine.board());
             println!(
                 "info string eval hce {hce} nnue {nnue} blend {blend} blended {blended} static {static_score}",
                 hce = hce.map_or_else(|| "none".to_string(), |v| v.to_string()),
@@ -170,24 +194,19 @@ impl UciSession {
     fn handle_command(&mut self, cmd: UciCommand) -> bool {
         match cmd {
             UciCommand::Uci => {
-                // Non-blocking: if a running search holds the state lock,
-                // still complete the handshake with the state-independent
-                // options rather than freezing the protocol loop.
-                let printed = self
-                    .engine
-                    .try_with_search_state_ref(|state| self.options.print(state));
-                if printed.is_none() {
-                    self.options.print_basic();
-                }
+                // The search owns the state lock. Print the full option list
+                // cached when the session last configured the engine.
+                print!("{}", self.advertisement);
             }
             UciCommand::IsReady => {
                 print_ready();
             }
             UciCommand::UciNewGame => {
                 self.engine.new_game();
+                self.position_with_moves.clear();
             }
             UciCommand::Position(line) => {
-                self.handle_position(&line);
+                self.handle_position(line);
             }
             UciCommand::Perft(depth) => {
                 self.handle_perft(depth);
@@ -259,18 +278,62 @@ pub fn run_uci() {
 
 #[cfg(test)]
 mod tests {
-    use super::{blended_eval, scaled_eval};
+    use super::*;
 
     #[test]
-    fn scaled_eval_applies_percent_scale() {
-        assert_eq!(scaled_eval(200, 50), 100);
-        assert_eq!(scaled_eval(-200, 125), -250);
+    fn position_extensions_match_fresh_replays() {
+        let mut session = UciSession::new(1);
+        for (source, moves) in [
+            (
+                "position startpos moves",
+                "e2e4 a7a6 e4e5 d7d5 e5d6 c7d6 g1f3 b8c6 f1e2 g8f6 e1g1",
+            ),
+            (
+                "position fen 2k5/8/1QP4p/8/8/8/8/5K2 w - - 0 1 moves",
+                "b6a7 c8d8 a7b6 d8c8 b6a7 c8d8 a7b6 d8c8",
+            ),
+        ] {
+            let mut command = source.to_owned();
+            let mut hashes = Vec::new();
+            for mv in moves.split_whitespace() {
+                command.push(' ');
+                command.push_str(mv);
+                session.handle_position(command.clone());
+                let expected = parse_position_tokens(command.split_whitespace().skip(1)).unwrap();
+                let board = session.engine.board();
+                assert_eq!(board.to_fen(), expected.to_fen());
+                assert_eq!(board.hash(), expected.hash());
+                hashes.push(board.hash());
+                for &hash in &hashes {
+                    assert_eq!(
+                        board.repetition_counts.get(hash),
+                        expected.repetition_counts.get(hash)
+                    );
+                }
+            }
+        }
+        assert!(session.engine.board().is_draw());
     }
 
     #[test]
-    fn blended_eval_applies_nnue_weight() {
-        assert_eq!(blended_eval(100, 300, 100), 100);
-        assert_eq!(blended_eval(100, 300, 0), 300);
-        assert_eq!(blended_eval(100, 300, 25), 250);
+    fn position_cache_survives_rejections_and_resets_for_other_lines() {
+        let mut session = UciSession::new(1);
+        let original = "position startpos moves e2e4";
+        session.handle_position(original.to_owned());
+        let expected = session.engine.board().to_fen();
+        for bad in [" e7e5 e1e3", "junk e7e5"] {
+            session.handle_position(format!("{original}{bad}"));
+            assert_eq!(session.engine.board().to_fen(), expected);
+            assert_eq!(session.position_with_moves, original);
+        }
+
+        session.handle_command(UciCommand::UciNewGame);
+        session.handle_position("position startpos moves e2e4 e7e5".to_owned());
+        session.handle_position(original.to_owned()); // Take back the last move.
+        assert_eq!(session.engine.board().to_fen(), expected);
+        session.handle_position("position\tstartpos moves e2e4 c7c5".to_owned());
+        let expected =
+            parse_position_tokens(["startpos", "moves", "e2e4", "c7c5"].into_iter()).unwrap();
+        assert_eq!(session.engine.board().to_fen(), expected.to_fen());
     }
 }

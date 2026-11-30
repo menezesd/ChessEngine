@@ -4,8 +4,8 @@ mod sliders;
 
 use self::sliders::SliderType;
 use super::attack_tables::{
-    bishop_attacks, diagonal_rays, pawn_attacks_from_bitboard, rook_attacks, straight_rays,
-    KING_ATTACKS, KNIGHT_ATTACKS, PAWN_ATTACKS,
+    bishop_attacks, diagonal_rays, pawn_attacks_from_bitboard, rook_attacks, squares_between,
+    straight_rays, KING_ATTACKS, KNIGHT_ATTACKS, PAWN_ATTACKS,
 };
 use super::{Bitboard, Board, Color, Move, MoveList, Piece, Square};
 
@@ -43,30 +43,10 @@ impl Board {
     /// Create a simple move (quiet or capture), the most common case.
     #[inline]
     fn create_simple_move(&self, from: Square, to: Square) -> Move {
-        if self.piece_at(to).is_some() {
+        if self.all_occupied.contains(to) {
             Move::capture(from, to)
         } else {
             Move::quiet(from, to)
-        }
-    }
-
-    /// Create a promotion move (with or without capture).
-    #[inline]
-    fn create_promotion_move(&self, from: Square, to: Square, piece: Piece) -> Move {
-        if self.piece_at(to).is_some() {
-            Move::new_promotion_capture(from, to, piece)
-        } else {
-            Move::new_promotion(from, to, piece)
-        }
-    }
-
-    /// Create a castling move (kingside or queenside based on target file).
-    #[inline]
-    fn create_castling_move(from: Square, to: Square) -> Move {
-        if to.file() == 6 {
-            Move::castle_kingside(from, to)
-        } else {
-            Move::castle_queenside(from, to)
         }
     }
 
@@ -145,15 +125,7 @@ impl Board {
         } else if sliders == 0 {
             checkers
         } else {
-            let checker = Square::from_index(checkers.trailing_zeros() as usize);
-            let ranks = checker.rank() as i32 - king.rank() as i32;
-            let files = checker.file() as i32 - king.file() as i32;
-            let step = ranks.signum() * 8 + files.signum();
-            let mut squares = checkers;
-            for offset in 1..ranks.abs().max(files.abs()) {
-                squares |= 1 << (king.index() as i32 + step * offset);
-            }
-            squares
+            checkers | squares_between(index, checkers.trailing_zeros() as usize)
         }
     }
 
@@ -445,7 +417,8 @@ impl Board {
 
         let mut nodes = 0;
         for m in &moves {
-            let info = self.make_move(*m);
+            // Perft counts legal paths independently of game-history claims.
+            let info = self.make_search_move(*m);
             nodes += self.perft(depth - 1);
             self.unmake_move(*m, info);
         }

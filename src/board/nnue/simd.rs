@@ -45,6 +45,31 @@ pub(super) fn move_weights(
     }
 }
 
+/// Keep the exact value modulo 2^16 while applying an embedded net's deltas.
+#[inline]
+pub(super) fn move_compact_weights(
+    parent: &[i16; HIDDEN_SIZE],
+    child: &mut [i16; HIDDEN_SIZE],
+    added: &[i16; HIDDEN_SIZE],
+    removed: &[i16; HIDDEN_SIZE],
+    captured: Option<&[i16; HIDDEN_SIZE]>,
+) {
+    if let Some(captured) = captured {
+        for (index, lane) in child.iter_mut().enumerate() {
+            *lane = parent[index]
+                .wrapping_add(added[index])
+                .wrapping_sub(removed[index])
+                .wrapping_sub(captured[index]);
+        }
+    } else {
+        for (index, lane) in child.iter_mut().enumerate() {
+            *lane = parent[index]
+                .wrapping_add(added[index])
+                .wrapping_sub(removed[index]);
+        }
+    }
+}
+
 /// Compute the `SCReLU` activation and output dot product.
 #[inline]
 #[must_use]
@@ -62,6 +87,17 @@ pub(super) fn screlu_dot_i32(acc: &[i32; HIDDEN_SIZE], weights: &[i16; HIDDEN_SI
     acc.iter()
         .zip(weights)
         .map(|(&value, &weight)| screlu_product(value, weight))
+        .sum()
+}
+
+#[inline]
+pub(super) fn screlu_dot_compact(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]) -> i32 {
+    acc.iter()
+        .zip(weights)
+        .map(|(&value, &weight)| {
+            let activated = i32::from(value.clamp(0, QA as i16));
+            activated * activated * i32::from(weight)
+        })
         .sum()
 }
 

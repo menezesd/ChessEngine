@@ -660,19 +660,25 @@ class ImprovedChessDataset(Dataset):
 
 
 def split_dataset(dataset, val_split, seed=42):
-    """Keep duplicate positions and all their mirrors in a single split."""
+    """Keep duplicate inputs and their file and color mirrors in one split."""
     if not 0.0 <= val_split < 1.0:
         raise ValueError("val_split must be between 0 (inclusive) and 1 (exclusive)")
     if not dataset.positions:
         raise ValueError("no usable training positions")
+    if not val_split:
+        return Subset(dataset, range(len(dataset))), Subset(dataset, range(0))
 
     def position_key(pos):
-        # Move counters do not make a new position for the neural evaluator.
-        return " ".join(pos["fen"].split()[:4])
+        # Normalize to the network's side-to-move perspective. The input
+        # features depend on piece placement, with file mirrors augmented.
+        ranks = pos["fen"].split(maxsplit=1)[0].split("/")
+        if not pos["stm"]:
+            ranks = [rank.swapcase() for rank in reversed(ranks)]
+        return min("/".join(ranks), "/".join(rank[::-1] for rank in ranks))
 
     keys = list(dict.fromkeys(position_key(pos) for pos in dataset.positions))
     random.Random(seed).shuffle(keys)
-    val_count = min(len(keys) - 1, max(1, int(len(keys) * val_split))) if val_split else 0
+    val_count = min(len(keys) - 1, max(1, int(len(keys) * val_split)))
     validation_keys = set(keys[:val_count])
     train_indices, validation_indices = [], []
     count = len(dataset.positions)

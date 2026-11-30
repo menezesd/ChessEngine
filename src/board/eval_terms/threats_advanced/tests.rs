@@ -9,21 +9,21 @@ fn test_fork_detection() {
 
 #[test]
 fn test_between_mask() {
-    let mask = Board::between_mask(0, 63);
+    let mask = squares_between(0, 63);
     assert!((mask & (1u64 << 9)) != 0, "b2 should be between a1 and h8");
     assert!((mask & (1u64 << 18)) != 0, "c3 should be between a1 and h8");
 }
 
 #[test]
 fn test_between_mask_file() {
-    let mask = Board::between_mask(0, 56);
+    let mask = squares_between(0, 56);
     assert!((mask & (1u64 << 8)) != 0, "a2 should be between a1 and a8");
     assert!((mask & (1u64 << 48)) != 0, "a7 should be between a1 and a8");
 }
 
 #[test]
 fn test_between_mask_rank() {
-    let mask = Board::between_mask(0, 7);
+    let mask = squares_between(0, 7);
     assert!((mask & (1u64 << 1)) != 0, "b1 should be between a1 and h1");
     assert!((mask & (1u64 << 6)) != 0, "g1 should be between a1 and h1");
 }

@@ -17,18 +17,8 @@ impl MoveList {
         }
     }
 
-    /// Append a move, silently discarding it if the list is already at
-    /// capacity.
-    ///
-    /// `MAX_MOVES` comfortably exceeds the ~218-move ceiling for any legal
-    /// chess position, so this never triggers during ordinary play. It can
-    /// be reached from externally supplied FEN/EPD input (`position fen`,
-    /// `setboard`) that packs far more sliding pieces onto the board than
-    /// any legal game allows, which parses successfully -- piece counts per
-    /// type are unbounded -- and can push pseudo-legal generation past 256
-    /// moves before legality filtering thins the list. Dropping the
-    /// overflow keeps that pathological-but-parseable input from crashing
-    /// the engine process.
+    /// Append a move, capped at the inline capacity. Malformed positions
+    /// supplied through FEN or EPD can exceed it during pseudo-legal generation.
     pub(crate) fn push(&mut self, mv: Move) {
         if self.len < MAX_MOVES {
             self.moves[self.len] = mv;
@@ -41,8 +31,10 @@ impl MoveList {
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(Move) -> bool) {
-        let mut kept = 0;
-        for index in 0..self.len {
+        let Some(mut kept) = self.as_slice().iter().position(|&mv| !keep(mv)) else {
+            return;
+        };
+        for index in kept + 1..self.len {
             let mv = self.moves[index];
             if keep(mv) {
                 self.moves[kept] = mv;

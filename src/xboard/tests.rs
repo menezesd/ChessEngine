@@ -398,6 +398,119 @@ fn test_start_thinking_skips_when_not_engine_turn() {
 }
 
 #[test]
+fn terminal_positions_do_not_spawn_a_move_search() {
+    let mut handler = XBoardHandler::new();
+    for fen in [
+        "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+        "7k/5K2/6Q1/8/8/8/8/8 b - - 0 1",
+    ] {
+        handler.handle_command(&XBoardCommand::SetBoard(fen.to_string()));
+        handler.handle_command(&XBoardCommand::Go);
+        assert!(handler.should_think(), "{fen}");
+        handler.start_thinking();
+        assert!(handler.thinking.is_none(), "{fen}");
+    }
+}
+
+#[test]
+fn matching_ponder_move_keeps_the_worker_and_miss_restarts() {
+    for (reply, change_depth, hit) in [
+        ("e2e4", false, true),
+        ("d2d4", false, false),
+        ("e2e4", true, false),
+    ] {
+        let mut handler = XBoardHandler::new();
+        handler.handle_command(&XBoardCommand::Memory(1));
+        handler.engine_color = Some(Color::Black);
+        handler.pondering_enabled = true;
+        handler.max_depth = 2;
+        let predicted = handler.board.parse_move("e2e4").unwrap();
+        handler.start_ponder(predicted);
+        let ponder = handler.ponder.as_ref().unwrap();
+        let worker = ponder.handle.thread().id();
+        let clock = ponder.clock.clone();
+        let (_, soft, hard) = clock.snapshot();
+        assert_eq!((soft, hard), (None, None));
+
+        handler.handle_command(&XBoardCommand::St(1));
+        if change_depth {
+            handler.handle_command(&XBoardCommand::Sd(1));
+        }
+        let before_move = std::time::Instant::now();
+
+        assert!(handler
+            .handle_command(&XBoardCommand::UserMove(reply.to_string()))
+            .is_none());
+        handler.start_thinking();
+        let foreground = handler.thinking.as_ref().unwrap().thread().id();
+        assert_eq!(worker == foreground, hit);
+        let (start, soft, hard) = clock.snapshot();
+        if hit {
+            assert!(start >= before_move);
+            assert_eq!(soft.unwrap() - start, Duration::from_secs(1));
+            assert_eq!(soft, hard);
+        } else {
+            assert_eq!((soft, hard), (None, None));
+        }
+        assert!(handler.ponder.is_none());
+        assert!(handler.finish_thinking().unwrap().text.starts_with("move "));
+        assert_eq!(handler.move_history.len(), 2);
+        assert_eq!(handler.board.side_to_move(), Color::White);
+    }
+}
+
+#[test]
+fn rejected_position_and_move_keep_the_same_running_search() {
+    let mut handler = XBoardHandler::new();
+    handler.handle_command(&XBoardCommand::Memory(1));
+    handler.engine_color = Some(Color::White);
+    handler.start_thinking();
+    let worker = handler.thinking.as_ref().unwrap().thread().id();
+    let starting_hash = handler.board.hash();
+
+    for cmd in [
+        XBoardCommand::SetBoard("8/8/8/8/8/8/8/K7 w - - 0 1".to_string()),
+        XBoardCommand::UserMove("e2e5".to_string()),
+    ] {
+        assert!(handler.handle_command(&cmd).is_some());
+        assert_eq!(handler.board.hash(), starting_hash);
+        assert_eq!(handler.thinking.as_ref().unwrap().thread().id(), worker);
+    }
+
+    assert!(handler
+        .handle_command(&XBoardCommand::UserMove("e2e4".to_string()))
+        .is_none());
+    assert!(handler.thinking.is_none());
+    assert_eq!(handler.board.side_to_move(), Color::Black);
+}
+
+#[test]
+fn changed_limits_cancel_the_old_move_search() {
+    let mut handler = XBoardHandler::new();
+    handler.handle_command(&XBoardCommand::Memory(1));
+    handler.handle_command(&XBoardCommand::Go);
+    let starting_hash = handler.board.hash();
+    for command in [
+        XBoardCommand::Sd(3),
+        XBoardCommand::St(1),
+        XBoardCommand::Level {
+            moves_per_session: 40,
+            base_seconds: 120,
+            increment_seconds: 1,
+        },
+    ] {
+        handler.start_thinking();
+        assert!(handler.thinking.is_some());
+        assert!(handler.handle_command(&command).is_none());
+        assert!(handler.thinking.is_none());
+        assert_eq!(handler.board.hash(), starting_hash);
+    }
+    handler.start_thinking();
+    assert!(handler.finish_thinking().is_some());
+    assert_eq!(handler.move_history.len(), 1);
+}
+
+#[test]
 fn test_finished_search_makes_engine_move() {
     let mut handler = XBoardHandler::new();
     handler.max_depth = 1;

@@ -25,20 +25,25 @@ impl XBoardHandler {
     fn spawn_search(
         &self,
         mut board: Board,
-        ponder_move: Option<Move>,
+        ponder: Option<(Move, Arc<AtomicBool>)>,
         mut config: SearchConfig,
         stop: Arc<AtomicBool>,
         name: &str,
     ) -> thread::JoinHandle<SearchResult> {
-        let root = board.clone();
-        if let Some(mv) = ponder_move {
+        let ponder = ponder.map(|(mv, hit)| {
+            let prefix = board.move_to_san(&mv);
             board.make_move(mv);
-        }
+            (prefix, hit)
+        });
+        let root = board.clone();
         let post = Arc::clone(&self.post_thinking);
         config.info_callback = Some(Arc::new(move |info| {
             if post.load(Ordering::Relaxed) {
                 let mut stdout = io::stdout().lock();
-                writeln!(stdout, "{}", format_search_info(&root, info, ponder_move)).ok();
+                let prefix = ponder.as_ref().and_then(|(prefix, hit)| {
+                    (!hit.load(Ordering::Acquire)).then_some(prefix.as_str())
+                });
+                writeln!(stdout, "{}", format_search_info(&root, info, prefix)).ok();
                 stdout.flush().ok();
             }
         }));
@@ -103,20 +108,51 @@ impl XBoardHandler {
         self.stop_ponder();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let hit = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(SearchClock::new(Instant::now(), None, None));
+        let mut config = SearchConfig::depth(self.max_depth);
+        config.clock = Some(Arc::clone(&clock));
         let handle = self.spawn_search(
             self.board.clone(),
-            Some(ponder_move),
-            SearchConfig::depth(self.max_depth),
+            Some((ponder_move, Arc::clone(&hit))),
+            config,
             Arc::clone(&stop),
             "xboard-ponder",
         );
 
-        self.ponder = Some(PonderState { stop, handle });
+        self.ponder = Some(PonderState {
+            expected_move: ponder_move,
+            depth: self.max_depth,
+            clock,
+            hit,
+            stop,
+            handle,
+        });
+    }
+
+    /// The board already includes the opponent's move.
+    pub(super) fn accept_ponder(&mut self, played: Move) {
+        let time_control = self.time_control();
+        if self.should_think()
+            && self.ponder.as_ref().is_some_and(|ponder| {
+                ponder.expected_move == played && ponder.depth == self.search_depth(time_control)
+            })
+        {
+            let ponder = self.ponder.take().unwrap();
+            let start = Instant::now();
+            let (soft, hard) = Self::deadlines_at(time_control, start);
+            ponder.clock.reset(start, soft, hard);
+            ponder.hit.store(true, Ordering::Release);
+            self.stop_flag = ponder.stop;
+            self.thinking = Some(ponder.handle);
+        } else {
+            self.stop_ponder();
+        }
     }
 
     /// Start a move search without blocking command processing.
     pub(super) fn start_thinking(&mut self) {
-        if self.thinking.is_some() || !self.should_think() {
+        if self.thinking.is_some() || !self.should_think() || !self.board.has_legal_move() {
             return;
         }
         self.stop_ponder();
@@ -130,15 +166,7 @@ impl XBoardHandler {
             SearchConfig::from_limits(&self.search_limits(time_control))
         };
         // CECP depth and clock limits apply simultaneously.
-        config.max_depth = Some(
-            if matches!(time_control, TimeControl::Incremental { .. })
-                && self.board.has_single_legal_move()
-            {
-                self.max_depth.min(1)
-            } else {
-                self.max_depth
-            },
-        );
+        config.max_depth = Some(self.search_depth(time_control));
         self.thinking = Some(self.spawn_search(
             self.board.clone(),
             None,
@@ -146,6 +174,16 @@ impl XBoardHandler {
             Arc::clone(&self.stop_flag),
             "xboard-search",
         ));
+    }
+
+    fn search_depth(&self, time_control: TimeControl) -> u32 {
+        if matches!(time_control, TimeControl::Incremental { .. })
+            && self.board.has_single_legal_move()
+        {
+            self.max_depth.min(1)
+        } else {
+            self.max_depth
+        }
     }
 
     pub(super) fn time_control(&self) -> TimeControl {
@@ -178,15 +216,24 @@ impl XBoardHandler {
     }
 
     fn search_limits(&self, time_control: TimeControl) -> SearchLimits {
-        let (soft_ms, hard_ms) = time_control.compute_limits(&Self::xboard_time_config());
         let start = Instant::now();
-        let soft_deadline = deadline_after_ms(start, soft_ms);
-        let hard_deadline = deadline_after_ms(start, hard_ms);
+        let (soft_deadline, hard_deadline) = Self::deadlines_at(time_control, start);
         let clock = Arc::new(SearchClock::new(start, soft_deadline, hard_deadline));
         SearchLimits {
             clock,
             stop: self.stop_flag.clone(),
         }
+    }
+
+    fn deadlines_at(
+        time_control: TimeControl,
+        start: Instant,
+    ) -> (Option<Instant>, Option<Instant>) {
+        let (soft_ms, hard_ms) = time_control.compute_limits(&Self::xboard_time_config());
+        (
+            deadline_after_ms(start, soft_ms),
+            deadline_after_ms(start, hard_ms),
+        )
     }
 
     /// Get a hint (quick search).

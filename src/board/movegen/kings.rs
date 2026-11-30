@@ -17,8 +17,7 @@ impl Board {
                 && self.is_empty(Square::new(back_rank, 6))
                 && self.piece_at(Square::new(back_rank, 7)) == Some((color, Piece::Rook))
             {
-                let to_sq = Square::new(back_rank, 6);
-                moves.push(Self::create_castling_move(from, to_sq));
+                moves.push(Move::castle_kingside(from, Square::new(back_rank, 6)));
             }
             if self.has_castling_right(color, 'Q')
                 && self.is_empty(Square::new(back_rank, 1))
@@ -26,8 +25,7 @@ impl Board {
                 && self.is_empty(Square::new(back_rank, 3))
                 && self.piece_at(Square::new(back_rank, 0)) == Some((color, Piece::Rook))
             {
-                let to_sq = Square::new(back_rank, 2);
-                moves.push(Self::create_castling_move(from, to_sq));
+                moves.push(Move::castle_queenside(from, Square::new(back_rank, 2)));
             }
         }
     }
@@ -91,10 +89,10 @@ impl Board {
         self.is_square_attacked(self.find_king(color), color.opponent())
     }
 
-    /// Test a legal, non-promoting capture for direct or discovered check
-    /// without changing the board.
-    pub(in crate::board) fn capture_gives_check(&self, mv: Move, piece: Piece) -> bool {
-        debug_assert!(mv.is_capture() && !mv.is_promotion());
+    /// Test a legal move for direct or discovered check without changing
+    /// the board. Promotions and castling also change the attacking pieces.
+    pub(in crate::board) fn ordinary_move_gives_check(&self, mv: Move, piece: Piece) -> bool {
+        debug_assert!(!mv.is_castling() && !mv.is_promotion());
         let color = self.side_to_move();
         let king = self.find_king(color.opponent());
         let from = Bitboard::from_square(mv.from()).0;

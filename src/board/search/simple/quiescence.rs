@@ -51,8 +51,18 @@ impl SimpleSearchContext<'_> {
         } else {
             DELTA_MARGIN + DELTA_MARGIN_DEEP
         };
-        if stand_pat + piece_value(victim) + margin < alpha {
+        let victim_value = piece_value(victim);
+        if stand_pat + victim_value + margin < alpha {
             return true;
+        }
+
+        // The opponent can gain at most the mover's value on the first
+        // recapture unless a pawn promotes. The SEE thresholds are nonpositive.
+        if attacker == Piece::King
+            || (piece_value(attacker) <= victim_value
+                && m.to().rank() != self.board.side_to_move().opponent().pawn_promotion_rank())
+        {
+            return false;
         }
 
         let see_threshold = if qdepth <= SEE_SHALLOW_DEPTH {
@@ -100,7 +110,18 @@ impl SimpleSearchContext<'_> {
 
     /// Quiescence search for tactical stability with SEE and delta pruning.
     /// `ply` is the total ply from root (for correct mate score adjustment).
-    pub fn quiesce(&mut self, mut alpha: i32, beta: i32, ply: usize, qdepth: i32) -> i32 {
+    pub fn quiesce(&mut self, alpha: i32, beta: i32, ply: usize, qdepth: i32) -> i32 {
+        self.quiesce_checked(alpha, beta, ply, qdepth, None)
+    }
+
+    pub(super) fn quiesce_checked(
+        &mut self,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        qdepth: i32,
+        known_check: Option<bool>,
+    ) -> i32 {
         if !self.try_visit_node(ply) {
             return 0;
         }
@@ -117,12 +138,16 @@ impl SimpleSearchContext<'_> {
             return score;
         }
 
-        let in_check = self.board.is_in_check(self.board.side_to_move());
+        debug_assert!(known_check
+            .is_none_or(|check| check == self.board.is_in_check(self.board.side_to_move())));
+        let in_check =
+            known_check.unwrap_or_else(|| self.board.is_in_check(self.board.side_to_move()));
         let claim_next_move = self.board.halfmove_clock() == FIFTY_MOVE_RULE_HALFMOVES - 1;
         let depth_limit = MAX_QSEARCH_DEPTH + if in_check { QSEARCH_CHECK_EXTENSION } else { 0 };
-        // Keep searching evasions briefly past the capture horizon. The
-        // full-width search can already have reached the fixed stack limit.
-        if ply >= crate::board::MAX_PLY || qdepth >= depth_limit {
+        // At a draw claim, search the last reversible move even after the
+        // capture horizon. Its child has either reached the draw boundary
+        // or reset the clock. The fixed stack limit still applies.
+        if ply >= crate::board::MAX_PLY || (qdepth >= depth_limit && !claim_next_move) {
             return self.score_at_search_limit(ply);
         }
 
@@ -189,7 +214,7 @@ impl SimpleSearchContext<'_> {
                 let saves_draw = alpha < 0
                     && !m.is_en_passant()
                     && self.board.is_insufficient_material_without(m.to());
-                if !saves_draw && !self.board.capture_gives_check(m, piece) {
+                if !saves_draw && !self.board.ordinary_move_gives_check(m, piece) {
                     continue;
                 }
             }
@@ -244,6 +269,17 @@ mod tests {
     }
 
     #[test]
+    fn quiescence_applies_see_when_equal_trade_allows_promotion() {
+        let mut board = Board::from_fen("r1R5/1P5k/8/8/8/8/8/3K4 b - - 0 1");
+        let capture = board.parse_move("a8c8").unwrap();
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let ctx = super::super::test_context(&mut board, &mut state, &stop);
+
+        assert!(ctx.should_prune_quiescence_capture(capture, crate::board::Piece::Rook, 0, 0, 0));
+    }
+
+    #[test]
     fn quiescence_keeps_checkmating_capture_despite_delta_pruning() {
         for (alpha, beta) in [(-SCORE_INFINITE, SCORE_INFINITE), (3000, 3001)] {
             let mut board = Board::from_fen("7k/5K1p/6p1/4N3/8/8/8/7R w - - 0 1");
@@ -266,7 +302,7 @@ mod tests {
         let mut board = Board::from_fen("8/8/8/R4pPk/8/8/8/K7 w - f6 0 1");
         let mv = board.parse_move("g5f6").unwrap();
 
-        assert!(board.capture_gives_check(mv, crate::board::Piece::Pawn));
+        assert!(board.ordinary_move_gives_check(mv, crate::board::Piece::Pawn));
     }
 
     #[test]
@@ -290,6 +326,19 @@ mod tests {
         assert_eq!(
             ctx.quiesce(-SCORE_INFINITE, SCORE_INFINITE, 0, MAX_QSEARCH_DEPTH),
             -MATE_SCORE
+        );
+    }
+
+    #[test]
+    fn quiescence_respects_the_fifty_move_claim_at_its_depth_limit() {
+        let mut board = Board::from_fen("7k/8/8/8/8/8/N7/KB1B4 w - - 99 1");
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
+        assert!(ctx.evaluate_static(1) > 500);
+        assert_eq!(
+            ctx.quiesce(-SCORE_INFINITE, SCORE_INFINITE, 1, MAX_QSEARCH_DEPTH),
+            0
         );
     }
 

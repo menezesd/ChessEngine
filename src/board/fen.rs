@@ -26,9 +26,11 @@ impl Board {
     ///
     /// Returns an error if the FEN string is invalid.
     pub fn try_from_fen(fen: &str) -> Result<Self, FenError> {
-        let mut board = Board::empty();
         let parts: Vec<&str> = fen.split_whitespace().collect();
+        Self::try_from_fen_fields(&parts)
+    }
 
+    pub(crate) fn try_from_fen_fields(parts: &[&str]) -> Result<Self, FenError> {
         if parts.len() < 4 {
             return Err(FenError::TooFewParts { found: parts.len() });
         }
@@ -36,6 +38,7 @@ impl Board {
             return Err(FenError::TooManyParts { found: parts.len() });
         }
 
+        let mut board = Board::empty();
         // Parse piece placement
         let mut rank_count = 0;
         for (rank_idx, rank_str) in parts[0].split('/').enumerate() {
@@ -99,7 +102,7 @@ impl Board {
         parse_castling_rights(&mut board, parts[2])?;
         board.en_passant_target = parse_en_passant_target(parts[3], board.white_to_move)?;
 
-        parse_move_counters(&mut board, &parts)?;
+        parse_move_counters(&mut board, parts)?;
 
         board.hash = board.calculate_initial_hash();
         board.repetition_counts.set(board.hash, 1);

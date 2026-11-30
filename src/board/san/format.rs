@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use crate::board::{Board, Move, Piece};
 
 impl Board {
@@ -7,6 +9,7 @@ impl Board {
     #[must_use]
     pub fn move_to_san(&self, mv: &Move) -> String {
         let mut san = String::new();
+        let piece = self.piece_on(mv.from());
 
         if mv.is_castling() {
             if mv.is_castle_kingside() {
@@ -15,8 +18,6 @@ impl Board {
                 san.push_str("O-O-O");
             }
         } else {
-            let piece = self.piece_on(mv.from());
-
             if let Some(p) = piece {
                 self.append_san_piece_prefix(&mut san, *mv, p);
             }
@@ -25,7 +26,7 @@ impl Board {
                 san.push('x');
             }
 
-            san.push_str(&mv.to().to_string());
+            write!(san, "{}", mv.to()).expect("writing to a string is infallible");
 
             if let Some(promo) = mv.promotion() {
                 san.push('=');
@@ -33,13 +34,19 @@ impl Board {
             }
         }
 
-        let mut test_board = self.clone();
-        test_board.make_move(*mv);
-
-        if test_board.is_checkmate() {
-            san.push('#');
-        } else if test_board.is_in_check(test_board.side_to_move()) {
-            san.push('+');
+        if mv.is_castling()
+            || mv.is_promotion()
+            || piece.is_none_or(|piece| self.ordinary_move_gives_check(*mv, piece))
+        {
+            let mut test_board = self.clone();
+            test_board.make_search_move(*mv);
+            if test_board.is_in_check(test_board.side_to_move()) {
+                san.push(if test_board.has_legal_move() {
+                    '+'
+                } else {
+                    '#'
+                });
+            }
         }
 
         san
@@ -66,25 +73,20 @@ impl Board {
     /// Determine if disambiguation is needed for a piece move.
     /// Returns (`needs_file`, `needs_rank`).
     pub(super) fn needs_disambiguation(&self, mv: Move, piece: Piece) -> (bool, bool) {
-        let mut board_copy = self.clone();
-        let moves = board_copy.generate_moves();
-        let same_dest_moves: Vec<&Move> = moves
-            .iter()
-            .filter(|m| {
-                m.to() == mv.to() && self.piece_on(m.from()) == Some(piece) && m.from() != mv.from()
-            })
-            .collect();
-
-        if same_dest_moves.is_empty() {
+        let mut alternate = false;
+        let mut same_file = false;
+        let mut same_rank = false;
+        for from in self.pieces_of(self.side_to_move(), piece).iter() {
+            if from == mv.from() || self.legal_move_at(from, mv.to(), None).is_none() {
+                continue;
+            }
+            alternate = true;
+            same_file |= from.file() == mv.from().file();
+            same_rank |= from.rank() == mv.from().rank();
+        }
+        if !alternate {
             return (false, false);
         }
-
-        let same_file = same_dest_moves
-            .iter()
-            .any(|m| m.from().file() == mv.from().file());
-        let same_rank = same_dest_moves
-            .iter()
-            .any(|m| m.from().rank() == mv.from().rank());
 
         match (same_file, same_rank) {
             (false, _) => (true, false),

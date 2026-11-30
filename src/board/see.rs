@@ -66,6 +66,16 @@ impl Board {
         target: Square,
         occupancy: u64,
     ) -> Option<(Piece, Bitboard)> {
+        let king = Bitboard((attackers.0 & self.pieces_of(side, Piece::King).0).isolate_lowest_one());
+        // A legal king capture ends the exchange with the full victim value.
+        // A promoting pawn can gain more, so keep pawn priority on that rank.
+        if !king.is_empty()
+            && target.rank() != side.pawn_promotion_rank()
+            && self.see_capture_is_legal(king, Piece::King, target, side, occupancy)
+        {
+            return Some((Piece::King, king));
+        }
+
         for piece in [
             Piece::Pawn,
             Piece::Knight,

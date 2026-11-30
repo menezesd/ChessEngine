@@ -8,9 +8,7 @@ use crate::board::{Board, Move, SearchIterationInfo};
 use crate::tt::TranspositionTable;
 
 use super::super::simple::simple_search_multipv;
-use super::super::{
-    HceOptions, SearchConfig, SearchParams, SearchState, StaticEvalOptions, DEFAULT_MAX_DEPTH,
-};
+use super::super::{HceOptions, SearchConfig, SearchParams, SearchState, StaticEvalOptions};
 
 /// Shared state across all worker threads.
 pub struct SharedSearchState {
@@ -45,6 +43,7 @@ pub struct SharedSearchState {
     pub nnue_static_blend: i32,
     /// Whether static-evaluation tracing is enabled.
     pub trace: bool,
+    pub(crate) use_full_endgames: bool,
 }
 
 impl SharedSearchState {
@@ -68,6 +67,7 @@ impl SharedSearchState {
             nnue_static_eval_scale: state.nnue_static_eval_scale,
             nnue_static_blend: state.nnue_static_blend,
             trace: state.trace,
+            use_full_endgames: state.use_full_endgames,
         }
     }
 
@@ -111,22 +111,6 @@ pub(super) struct WorkerOutcome {
     pub(super) tt_hits: u64,
 }
 
-/// Get depth offset for a worker thread.
-///
-/// Thread 0 (main): searches at target depth.
-/// Thread 1: searches at depth + 1 (populates TT with deeper entries).
-/// Thread 2: searches at depth (different move order due to separate tables).
-/// Thread 3: searches at depth + 1.
-fn worker_depth_offset(worker_id: usize) -> u32 {
-    u32::from(!worker_id.is_multiple_of(2))
-}
-
-fn worker_search_depth(max_depth: u32, worker_id: usize) -> u32 {
-    max_depth
-        .max(1)
-        .saturating_add(worker_depth_offset(worker_id))
-}
-
 fn new_worker_state(shared: &SharedSearchState) -> SearchState {
     let mut local_state = SearchState::with_shared_tables(
         Arc::clone(&shared.tt),
@@ -144,6 +128,7 @@ fn new_worker_state(shared: &SharedSearchState) -> SearchState {
     local_state.nnue_static_eval_scale = shared.nnue_static_eval_scale;
     local_state.nnue_static_blend = shared.nnue_static_blend;
     local_state.trace = shared.trace;
+    local_state.use_full_endgames = shared.use_full_endgames;
     local_state
 }
 
@@ -153,7 +138,7 @@ pub(super) fn run_worker(
     worker_id: usize,
     mut board: Board,
     shared: Arc<SharedSearchState>,
-    mut config: SearchConfig,
+    config: SearchConfig,
     #[cfg(feature = "syzygy")] syzygy: Option<Arc<super::super::syzygy::Tablebases>>,
 ) -> WorkerOutcome {
     let mut local_state = new_worker_state(&shared);
@@ -162,8 +147,16 @@ pub(super) fn run_worker(
         local_state.syzygy = syzygy;
     }
 
-    let search_depth =
-        worker_search_depth(config.max_depth.unwrap_or(DEFAULT_MAX_DEPTH), worker_id);
+    run_worker_on_state(worker_id, &mut board, &mut local_state, &shared, config)
+}
+
+pub(super) fn run_worker_on_state(
+    worker_id: usize,
+    board: &mut Board,
+    state: &mut SearchState,
+    shared: &SharedSearchState,
+    mut config: SearchConfig,
+) -> WorkerOutcome {
     let completed = Arc::new(Mutex::new(None));
     let last_iteration = Arc::clone(&completed);
     let callback = config.info_callback.take();
@@ -174,18 +167,11 @@ pub(super) fn run_worker(
         }
     });
 
-    config.max_depth = Some(search_depth);
     config.info_callback = Some(record_iteration);
-    let move_result = simple_search_multipv(
-        &mut board,
-        &mut local_state,
-        &config,
-        &shared.stop,
-        worker_id,
-    );
+    let move_result = simple_search_multipv(board, state, &config, &shared.stop, worker_id);
 
-    shared.add_nodes(local_state.stats.nodes);
-    shared.update_seldepth(local_state.stats.seldepth);
+    shared.add_nodes(state.stats.nodes);
+    shared.update_seldepth(state.stats.seldepth);
 
     // Another worker can replace the root TT entry at any time. Its score
     // and requested depth do not describe this worker's selected move.
@@ -202,10 +188,10 @@ pub(super) fn run_worker(
             best_move: move_result,
             score,
             depth,
-            nodes: local_state.stats.total_nodes,
+            nodes: state.stats.nodes,
         },
         last_iteration,
-        tt_hits: local_state.stats.tt_hits,
+        tt_hits: state.stats.tt_hits,
     }
 }
 
@@ -217,9 +203,7 @@ mod tests {
 
     use crate::board::SearchState;
 
-    use super::{
-        new_worker_state, run_worker, worker_search_depth, SearchConfig, SharedSearchState,
-    };
+    use super::{new_worker_state, run_worker, SearchConfig, SharedSearchState};
 
     #[test]
     fn interrupted_worker_reports_only_completed_search_metadata() {
@@ -295,11 +279,22 @@ mod tests {
     }
 
     #[test]
-    fn worker_search_depth_alternates_helper_depth() {
-        assert_eq!(worker_search_depth(6, 0), 6);
-        assert_eq!(worker_search_depth(6, 1), 7);
-        assert_eq!(worker_search_depth(6, 2), 6);
-        assert_eq!(worker_search_depth(6, 3), 7);
+    fn helper_respects_the_requested_max_depth() {
+        let state = SearchState::new(1);
+        let shared = Arc::new(SharedSearchState::new(
+            &state,
+            Arc::new(AtomicBool::new(false)),
+            0,
+        ));
+        let outcome = run_worker(
+            1,
+            crate::board::Board::new(),
+            shared,
+            SearchConfig::depth(2),
+            #[cfg(feature = "syzygy")]
+            None,
+        );
+        assert_eq!(outcome.result.depth, 2);
     }
 
     #[test]
@@ -326,13 +321,6 @@ mod tests {
         )
         .result;
         assert_eq!(result.depth, 2);
-    }
-
-    #[test]
-    fn worker_search_depth_clamps_zero_and_saturates_max() {
-        assert_eq!(worker_search_depth(0, 0), 1);
-        assert_eq!(worker_search_depth(0, 1), 2);
-        assert_eq!(worker_search_depth(u32::MAX, 1), u32::MAX);
     }
 
     #[test]

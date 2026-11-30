@@ -12,10 +12,12 @@
 //! - Hanging pieces
 //! - Drawish endgame detection
 
-use super::attack_tables::{queen_attacks, slider_attacks, KNIGHT_ATTACKS};
+use super::attack_tables::{
+    diagonal_rays, queen_attacks, slider_attacks, squares_between, straight_rays, KNIGHT_ATTACKS,
+};
 use super::eval_terms::helpers::AttackContext;
 use super::masks::KING_ZONE_EXTENDED;
-use super::{Board, Color, Piece, Square};
+use super::{Bitboard, Board, Color, Piece, Square};
 
 mod score;
 
@@ -369,24 +371,17 @@ impl Board {
             let king_sq = self.king_square_index(pinned_color);
             let opponent = pinned_color.opponent();
 
-            for slider in [Piece::Bishop, Piece::Rook, Piece::Queen] {
-                for slider_sq in self.pieces_of(opponent, slider).iter() {
-                    let aligned = match slider {
-                        Piece::Bishop => Self::aligned_on_ray(slider_sq.index(), king_sq, true),
-                        Piece::Rook => Self::aligned_on_ray(slider_sq.index(), king_sq, false),
-                        Piece::Queen => {
-                            Self::aligned_on_ray(slider_sq.index(), king_sq, true)
-                                || Self::aligned_on_ray(slider_sq.index(), king_sq, false)
-                        }
-                        Piece::Pawn | Piece::Knight | Piece::King => false,
-                    };
-                    if !aligned {
-                        continue;
-                    }
-                    let between = Self::nnue_between_mask(slider_sq.index(), king_sq);
-                    let blockers = self.all_occupied.0 & between;
+            let diagonal = diagonal_rays(king_sq);
+            let straight = straight_rays(king_sq);
+            for (slider, ray) in [
+                (Piece::Bishop, diagonal),
+                (Piece::Rook, straight),
+                (Piece::Queen, diagonal | straight),
+            ] {
+                for slider_sq in Bitboard(self.pieces_of(opponent, slider).0 & ray).iter() {
+                    let blockers =
+                        self.all_occupied.0 & squares_between(slider_sq.index(), king_sq);
                     if !blockers.is_power_of_two()
-                        || blockers == 0
                         || (self.occupied_by(pinned_color).0 & blockers) == 0
                     {
                         continue;
@@ -511,52 +506,6 @@ impl Board {
             black_features.push(black);
         });
         (white_features, black_features)
-    }
-
-    fn nnue_between_mask(sq1: usize, sq2: usize) -> u64 {
-        let Some((file_step, rank_step)) = Self::nnue_line_step(sq1, sq2) else {
-            return 0;
-        };
-        let file2 = sq2 % 8;
-        let rank2 = sq2 / 8;
-        let mut file = sq1 as i32 % 8 + file_step;
-        let mut rank = sq1 as i32 / 8 + rank_step;
-        let mut mask = 0u64;
-        while file != file2 as i32 || rank != rank2 as i32 {
-            if !(0..=7).contains(&file) || !(0..=7).contains(&rank) {
-                return 0;
-            }
-            mask |= 1u64 << (rank * 8 + file);
-            file += file_step;
-            rank += rank_step;
-        }
-        mask
-    }
-
-    fn aligned_on_ray(sq1: usize, sq2: usize, diagonal: bool) -> bool {
-        let file_delta = (sq2 % 8) as i32 - (sq1 % 8) as i32;
-        let rank_delta = (sq2 / 8) as i32 - (sq1 / 8) as i32;
-        if diagonal {
-            file_delta.abs() == rank_delta.abs() && file_delta != 0
-        } else {
-            (file_delta == 0 || rank_delta == 0) && file_delta != rank_delta
-        }
-    }
-
-    fn nnue_line_step(sq1: usize, sq2: usize) -> Option<(i32, i32)> {
-        let file_delta = (sq2 % 8) as i32 - (sq1 % 8) as i32;
-        let rank_delta = (sq2 / 8) as i32 - (sq1 / 8) as i32;
-        if file_delta == 0 && rank_delta == 0 {
-            None
-        } else if file_delta == 0 {
-            Some((0, rank_delta.signum()))
-        } else if rank_delta == 0 {
-            Some((file_delta.signum(), 0))
-        } else if file_delta.abs() == rank_delta.abs() {
-            Some((file_delta.signum(), rank_delta.signum()))
-        } else {
-            None
-        }
     }
 
     pub(crate) fn add_nnue_dynamic_features(

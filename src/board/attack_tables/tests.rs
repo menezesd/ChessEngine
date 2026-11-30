@@ -61,3 +61,26 @@ fn test_slider_attacks_compatibility() {
         }
     }
 }
+
+#[test]
+fn squares_between_matches_coordinate_walk_for_every_pair() {
+    for from in 0i32..64 {
+        for to in 0i32..64 {
+            let ranks = to / 8 - from / 8;
+            let files = to % 8 - from % 8;
+            let distance = i32::max(ranks.abs(), files.abs());
+            let mut expected = 0;
+            if ranks == 0 || files == 0 || ranks.abs() == files.abs() {
+                let step = ranks.signum() * 8 + files.signum();
+                for offset in 1..distance {
+                    expected |= 1 << (from + offset * step);
+                }
+            }
+            assert_eq!(
+                squares_between(from as usize, to as usize),
+                expected,
+                "from {from} to {to}"
+            );
+        }
+    }
+}

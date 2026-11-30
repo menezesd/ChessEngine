@@ -2,31 +2,43 @@
 use std::collections::VecDeque;
 
 use super::indexing::{
-    MinorMaterial, MinorPosition, BISHOP_KNIGHT_BLOCK_SIZE, BISHOP_PAIR_BLOCK_SIZE, KING_ANCHORS,
-    KNIGHT_PAIR_DISTANCE_BITS, NO_WIN,
+    MinorMaterial, MinorPosition, BISHOP_KNIGHT_BLOCK_SIZE, BISHOP_PAIR_BLOCK_SIZE,
+    KNIGHT_PAIR_COUNT, KNIGHT_PAIR_DISTANCE_BITS, NO_WIN,
 };
-use super::{bishop_attacks, bit, knight_attacks, squares};
+use super::{bishop_attacks, bit, knight_attacks, squares, KING_PAIRS};
+
+const fn knight_pairs() -> [[usize; 2]; KNIGHT_PAIR_COUNT] {
+    let mut pairs = [[0; 2]; KNIGHT_PAIR_COUNT];
+    let mut high = 1;
+    let mut index = 0;
+    while high < 64 {
+        let mut low = 0;
+        while low < high {
+            pairs[index] = [low, high];
+            index += 1;
+            low += 1;
+        }
+        high += 1;
+    }
+    pairs
+}
+
+static KNIGHT_PAIRS: [[usize; 2]; KNIGHT_PAIR_COUNT] = knight_pairs();
 
 impl MinorPosition {
     fn from_index(index: usize, material: MinorMaterial) -> Self {
         let attacking = index & 1 != 0;
         let index = index >> 1;
-        let (second, first, king, defender) = match material {
-            MinorMaterial::BishopKnight | MinorMaterial::KnightPair => (
-                index & 63,
-                (index >> 6) & 63,
-                (index >> 12) & 63,
-                KING_ANCHORS[index >> 18],
-            ),
+        let per_pair = material.positions_per_pair();
+        let [defender, king] = KING_PAIRS[index / per_pair];
+        let pieces = index % per_pair;
+        let [first, second] = match material {
+            MinorMaterial::BishopKnight => [pieces / 64, pieces % 64],
+            MinorMaterial::KnightPair => KNIGHT_PAIRS[pieces],
             MinorMaterial::BishopPair => {
-                let light = (index & 31) * 2;
-                let dark = ((index >> 5) & 31) * 2;
-                (
-                    light | (((light / 8) & 1) ^ 1),
-                    dark | ((dark / 8) & 1),
-                    (index >> 10) & 63,
-                    KING_ANCHORS[index >> 16],
-                )
+                let dark = (pieces / 32) * 2;
+                let light = (pieces % 32) * 2;
+                [dark | ((dark / 8) & 1), light | (((light / 8) & 1) ^ 1)]
             }
         };
         Self {
@@ -87,10 +99,7 @@ fn solve(material: MinorMaterial, attacks: &MinorAttacks<'_>) -> Vec<u8> {
     for (state, degree) in outdegree.iter_mut().enumerate().step_by(2) {
         let pos = MinorPosition::from_index(state, material);
         let occupied = pos.occupancy();
-        if occupied.count_ones() != 4
-            || attacks.king[pos.defender] & bit(pos.king) != 0
-            || pos.index(material) != state
-        {
+        if occupied.count_ones() != 4 || pos.index(material) != state {
             continue;
         }
         // Reflections can map two legal moves to the same successor.
@@ -205,18 +214,10 @@ pub(super) fn tables(king_attacks: &[u64; 64]) -> [Vec<u8>; 3] {
     ]
     .map(|(material, block_size)| {
         let distances = solve(material, &attacks);
-        // Group the positions by side to move, so each block only
-        // contains mate distances of one parity.
-        let grouped: Vec<_> = distances
+        assert!(distances
             .iter()
-            .step_by(2)
-            .chain(distances.iter().skip(1).step_by(2))
-            .map(|&distance| {
-                assert!(distance == NO_WIN || distance < 100);
-                distance as i8
-            })
-            .collect();
-        super::pack::distances(&grouped, block_size)
+            .all(|&distance| distance == NO_WIN || distance < 100));
+        super::pack::turn_grouped_distances(distances.into_iter().map(|d| d as i8), block_size)
     });
     // Almost every two-knight position draws. Store only the forced mates.
     let mut knight_pair = Vec::new();

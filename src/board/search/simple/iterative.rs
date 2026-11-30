@@ -34,21 +34,21 @@ fn effective_futility_margin(time_limit_ms: u64, configured_margin: i32) -> i32 
 }
 
 /// Prove a move's result when one or two reversible plies remain.
-fn outcome_near_fifty_moves(board: &mut Board, mv: Move) -> Option<i32> {
+fn outcome_near_fifty_moves(board: &mut Board, mv: Move, full_tables: bool) -> Option<i32> {
     let undo = board.make_move(mv);
     let outcome = if board.is_checkmate() {
         Some(1)
     } else if board.is_theoretical_draw() {
         Some(0)
     } else if board.halfmove_clock() == 0 {
-        endgame::score(board, 0, true).map(|score| -score.signum())
+        endgame::score(board, 0, true, full_tables).map(|score| -score.signum())
     } else {
         debug_assert_eq!(board.halfmove_clock(), FIFTY_MOVE_RULE_HALFMOVES - 1);
         let replies = board.generate_moves();
         let mut best = if replies.is_empty() { 0 } else { -1 };
         let mut unresolved = false;
         for reply in replies {
-            match outcome_near_fifty_moves(board, reply) {
+            match outcome_near_fifty_moves(board, reply, full_tables) {
                 Some(1) => {
                     best = 1;
                     break;
@@ -61,6 +61,36 @@ fn outcome_near_fifty_moves(board: &mut Board, mv: Move) -> Option<i32> {
     };
     board.unmake_move(mv, undo);
     outcome
+}
+
+fn fallback_reply_wins(board: &mut Board, reply: Move, full_tables: bool) -> bool {
+    let undo = board.make_search_move(reply);
+    let wins = board.is_checkmate()
+        || (reply.is_capture()
+            && endgame::score(board, 0, false, full_tables).is_some_and(|score| score < 0));
+    board.unmake_move(reply, undo);
+    wins
+}
+
+fn fallback_outcome(board: &mut Board, mv: Move, full_tables: bool) -> Option<i32> {
+    let undo = board.make_search_move(mv);
+    let score = if board.is_checkmate() {
+        Some(MATE_IN_ONE_SCORE)
+    } else if board.is_fifty_move_draw() {
+        Some(0)
+    } else {
+        endgame::score(board, 1, false, full_tables)
+            .map(|score| -score)
+            .or_else(|| {
+                board
+                    .generate_moves()
+                    .into_iter()
+                    .any(|reply| fallback_reply_wins(board, reply, full_tables))
+                    .then_some(-1)
+            })
+    };
+    board.unmake_move(mv, undo);
+    score
 }
 
 impl SimpleSearchContext<'_> {
@@ -159,7 +189,7 @@ impl SimpleSearchContext<'_> {
     /// Seed the fallback and allow partial depth one when no cached move exists.
     fn root_fallback(&mut self, track_partial: bool) -> Option<Move> {
         let first = self.root_moves.first().copied();
-        if self.board.halfmove_clock() >= FIFTY_MOVE_RULE_HALFMOVES - 1 {
+        if self.root_can_draw || self.board.halfmove_clock() >= FIFTY_MOVE_RULE_HALFMOVES - 1 {
             // The root moves were ranked by their known outcome.
             return first;
         }
@@ -195,8 +225,10 @@ impl SimpleSearchContext<'_> {
     }
 
     fn unsearched_root_move(&mut self) -> Option<Move> {
-        let pawn_value = crate::board::see::SEE_VALUES[Piece::Pawn.index()];
-        let capture = self
+        use crate::board::see::SEE_VALUES;
+
+        let pawn_value = SEE_VALUES[Piece::Pawn.index()];
+        let mut tactical = self
             .root_moves
             .iter()
             .copied()
@@ -205,17 +237,31 @@ impl SimpleSearchContext<'_> {
             })
             .map(|mv| (mv, self.board.see(mv.from(), mv.to())))
             .filter(|&(_, gain)| gain >= pawn_value)
-            .max_by_key(|&(_, gain)| gain)
-            .map(|(mv, _)| mv);
+            .max_by_key(|&(_, gain)| gain);
 
         // Near a draw claim, the rule-aware fallback below handles quiet moves.
-        let consider_quiet =
-            capture.is_none() && self.board.halfmove_clock() < FIFTY_MOVE_RULE_HALFMOVES - 2;
+        let consider_quiet = self.board.halfmove_clock() < FIFTY_MOVE_RULE_HALFMOVES - 2;
         let mut best_quiet = None;
         for &mv in &self.root_moves {
             let undo = self.board.make_search_move(mv);
-            let mate = self.board.is_checkmate();
-            if !mate && consider_quiet && !mv.is_tactical() {
+            if self.board.is_checkmate() {
+                self.board.unmake_move(mv, undo);
+                return Some(mv);
+            }
+            if let Some(piece) = mv.promotion().filter(|_| !mv.is_capture()) {
+                let gain = SEE_VALUES[piece.index()] - pawn_value;
+                if tactical.is_none_or(|(_, best_gain)| gain > best_gain)
+                    && Self::quiet_promotion_is_safe(
+                        self.board,
+                        mv,
+                        piece,
+                        self.state.use_full_endgames,
+                    )
+                {
+                    tactical = Some((mv, gain));
+                }
+            }
+            if tactical.is_none() && consider_quiet && !mv.is_tactical() {
                 let piece = self.board.piece_at(mv.to()).map(|(_, piece)| piece);
                 if piece.is_some_and(|piece| {
                     piece == Piece::King || !self.board.can_win_exchange_on(mv.to(), piece)
@@ -227,11 +273,82 @@ impl SimpleSearchContext<'_> {
                 }
             }
             self.board.unmake_move(mv, undo);
-            if mate {
-                return Some(mv);
-            }
         }
-        capture.or_else(|| best_quiet.map(|(mv, _)| mv))
+        tactical.or(best_quiet).map(|(mv, _)| mv)
+    }
+
+    fn quiet_promotion_is_safe(
+        board: &mut Board,
+        mv: Move,
+        piece: Piece,
+        full_tables: bool,
+    ) -> bool {
+        if board.can_win_exchange_on(mv.to(), piece) || board.is_insufficient_material() {
+            return false;
+        }
+        let replies = board.generate_moves();
+        // The promotion may stalemate or allow a decisive reply elsewhere.
+        !replies.is_empty()
+            && !replies
+                .into_iter()
+                .any(|reply| fallback_reply_wins(board, reply, full_tables))
+    }
+
+    fn exact_capture_fallback(&mut self, mv: Move) -> Option<Move> {
+        if self.board.all_occupied.popcount() > 5 {
+            return None;
+        }
+        let board = &mut *self.board;
+        let full_tables = self.state.use_full_endgames;
+        let (capture, score) = self
+            .root_moves
+            .iter()
+            .copied()
+            .filter(|mv| mv.is_capture())
+            .filter_map(|candidate| {
+                let undo = board.make_search_move(candidate);
+                let score = if board.is_insufficient_material() {
+                    Some(0)
+                } else {
+                    // Keep the interrupted path in memory, even when Syzygy is loaded.
+                    endgame::score(board, 1, false, full_tables).map(|score| -score)
+                };
+                board.unmake_move(candidate, undo);
+                score.map(|value| (candidate, value))
+            })
+            .max_by_key(|&(_, score)| score)?;
+        if capture == mv
+            || score < 0
+            || (score == 0
+                && self.line.game_has_repetition
+                && endgame::repeats_after(board, mv, &[]))
+        {
+            return None;
+        }
+        let preferred = fallback_outcome(board, mv, full_tables);
+        if score > 0 {
+            preferred.is_none_or(|score| score <= 0).then_some(capture)
+        } else {
+            preferred.is_some_and(|score| score < 0).then_some(capture)
+        }
+    }
+
+    fn repetition_fallback(&mut self, mv: Move) -> Option<Move> {
+        let board = &mut *self.board;
+        let full_tables = self.state.use_full_endgames;
+        if board.halfmove_clock() < 3
+            || !self.line.game_has_repetition
+            || endgame::repeats_after(board, mv, &[])
+        {
+            return None;
+        }
+        let draw =
+            self.root_moves.iter().copied().find(|&candidate| {
+                candidate != mv && endgame::repeats_after(board, candidate, &[])
+            })?;
+        fallback_outcome(board, mv, full_tables)
+            .is_some_and(|score| score < 0)
+            .then_some(draw)
     }
 
     fn first_iteration_fallback(
@@ -240,23 +357,29 @@ impl SimpleSearchContext<'_> {
         line_count: usize,
     ) -> Option<Move> {
         let mv = self.interrupted_root_move(fallback)?;
-        if line_count == 1
-            && self.root_moves.len() > 1
-            && self.board.halfmove_clock() == FIFTY_MOVE_RULE_HALFMOVES - 2
+        if line_count != 1 || self.root_moves.len() <= 1 {
+            return Some(mv);
+        }
+        let mv = self.exact_capture_fallback(mv).unwrap_or(mv);
+        if self.board.halfmove_clock() == FIFTY_MOVE_RULE_HALFMOVES - 2
             && self.board.all_occupied.popcount() <= 5
-            && outcome_near_fifty_moves(self.board, mv) == Some(-1)
+            && outcome_near_fifty_moves(self.board, mv, self.state.use_full_endgames) == Some(-1)
         {
             // Replace a proven loss only when a legal alternative holds.
             for &alternative in &self.root_moves {
                 if alternative != mv
-                    && outcome_near_fifty_moves(self.board, alternative)
-                        .is_some_and(|outcome| outcome >= 0)
+                    && outcome_near_fifty_moves(
+                        self.board,
+                        alternative,
+                        self.state.use_full_endgames,
+                    )
+                    .is_some_and(|outcome| outcome >= 0)
                 {
                     return Some(alternative);
                 }
             }
         }
-        Some(mv)
+        self.repetition_fallback(mv).or(Some(mv))
     }
 
     /// Complete all requested variations at a depth before publishing them.
@@ -312,8 +435,12 @@ impl SimpleSearchContext<'_> {
                 if self.should_stop() || self.node_budget_exhausted() {
                     break 'iteration;
                 }
-                self.root_order_move = previous_move
-                    .filter(|mv| self.root_moves_restricted && self.root_moves.contains(mv));
+                self.root_order_move = if self.root_can_draw {
+                    self.root_moves.first().copied()
+                } else {
+                    previous_move
+                        .filter(|mv| self.root_moves_restricted && self.root_moves.contains(mv))
+                };
                 let Some(score) = self.search_iteration(depth, guess) else {
                     return if completed_iteration {
                         self.interrupted_root_move(best_move)
@@ -368,7 +495,13 @@ impl SimpleSearchContext<'_> {
                 *previous = (score, Some(mv));
             }
             self.publish_iteration(depth, &mut lines);
-            if line_count == 1 && previous_lines[0].0 == MATE_IN_ONE_SCORE {
+            let score = previous_lines[0].0;
+            // The earlier mate seeds a mate-valued window for this search.
+            // Finish once it confirms that mate or a shorter one at full depth.
+            let confirmed_mate = previous_score >= MATE_THRESHOLD
+                && score >= previous_score
+                && MATE_SCORE - score <= depth as i32;
+            if line_count == 1 && (score == MATE_IN_ONE_SCORE || confirmed_mate) {
                 break;
             }
         }
@@ -395,7 +528,7 @@ impl SimpleSearchContext<'_> {
             let mv = if index == 0 {
                 Some(first_move)
             } else {
-                endgame::best_reply(self.board).or_else(|| {
+                endgame::best_reply(self.board, self.state.use_full_endgames).or_else(|| {
                     self.state
                         .tables
                         .tt
@@ -460,9 +593,7 @@ fn mate_distance(score: i32) -> Option<i32> {
 /// per-search counters must still describe this zero-node result rather than
 /// leaking values from a previous direct call that reused `SearchState`.
 fn record_zero_node_root_result(state: &mut SearchState) {
-    state.stats.nodes = 0;
-    state.stats.seldepth = 0;
-    state.stats.tt_hits = 0;
+    state.stats.reset_result();
 }
 
 fn report_resolved_root(config: &SearchConfig, multipv: u32, best_move: Option<Move>, score: i32) {
@@ -502,30 +633,37 @@ fn rank_drawn_root_moves(
     if !board.can_play_on_after_draw_claim() {
         return (moves.iter().map(|&mv| (mv, Some(0))).collect(), false);
     }
+    let promotions = endgame::quiet_promotion_outcomes(board, moves);
 
-    let can_reset_clock = board.halfmove_clock() >= FIFTY_MOVE_RULE_HALFMOVES - 1;
     let mut ranked: Vec<_> = moves
         .iter()
         .map(|&mv| {
             let undo = board.make_move(mv);
             let score = if board.is_checkmate() {
                 Some(MATE_IN_ONE_SCORE)
-            } else if board.halfmove_clock() == 0 && !board.is_theoretical_draw() {
-                score_after_zeroing_move(board, state)
-            } else {
+            } else if board.halfmove_clock() >= FIFTY_MOVE_RULE_HALFMOVES
+                || board.is_theoretical_draw()
+            {
                 Some(0)
+            } else if board.halfmove_clock() == 0 {
+                score_after_zeroing_move(board, state)
+                    .or_else(|| endgame::quiet_promotion_score(promotions, mv))
+            } else {
+                // A GUI may play bestmove even when a draw was available at
+                // the root. Keep proven draws ahead of unproven moves and losses.
+                endgame::score(board, 1, true, state.use_full_endgames).map(|score| -score)
             };
             board.unmake_move(mv, undo);
             (mv, score)
         })
         .collect();
-    let unresolved = can_reset_clock && ranked.iter().any(|(_, score)| score.is_none());
+    let unresolved = ranked.iter().any(|(_, score)| score.is_none());
     ranked.sort_by_key(|&(_, score)| std::cmp::Reverse((score.unwrap_or(0), score.is_some())));
     (ranked, unresolved)
 }
 
 fn score_after_zeroing_move(board: &mut Board, state: &SearchState) -> Option<i32> {
-    let score = endgame::score(board, 1, true).map(|value| -value);
+    let score = endgame::score(board, 1, true, state.use_full_endgames).map(|value| -value);
     #[cfg(feature = "syzygy")]
     let score = score.or_else(|| state.syzygy.as_ref()?.zeroing_move_score(board));
     #[cfg(not(feature = "syzygy"))]
@@ -538,12 +676,13 @@ fn report_exact_endgame(
     config: &SearchConfig,
     ranked: &[(Move, i32)],
     line_count: usize,
+    full_tables: bool,
 ) {
     for (index, &(mv, score)) in ranked.iter().take(line_count).enumerate() {
         report_resolved_line(config, index as u32 + 1, score, || {
             if score.abs() >= MATE_THRESHOLD {
                 let length = (MATE_SCORE - score.abs()) as usize;
-                endgame::mate_line(board, mv, length)
+                endgame::mate_line(board, mv, length, full_tables)
             } else {
                 mv.to_string()
             }
@@ -563,7 +702,7 @@ pub(in crate::board::search) fn try_syzygy_root(
         return None;
     }
     let tables = std::sync::Arc::get_mut(state.syzygy.as_mut()?)?;
-    if !tables.may_cover(board) {
+    if !tables.may_rank_root(board) {
         return None;
     }
     let count = config.multi_pv.max(1) as usize;
@@ -584,11 +723,24 @@ fn resolve_endgame_root(
     config: &SearchConfig,
     available_moves: &[Move],
     line_count: usize,
+    drawn: bool,
     stop: &AtomicBool,
 ) -> Option<Move> {
-    if let Some(ranked) = endgame::rank_moves(board, available_moves) {
+    if drawn {
+        #[cfg(feature = "syzygy")]
+        if board.halfmove_clock() < FIFTY_MOVE_RULE_HALFMOVES - 1
+            && board.can_play_on_after_draw_claim()
+            && endgame::probe(board, state.use_full_endgames).is_none()
+        {
+            // A repetition claim is optional. Syzygy can rank moves for
+            // positions outside the built-in tables.
+            return try_syzygy_root(board, state, config, available_moves, stop);
+        }
+        return None;
+    }
+    if let Some(ranked) = endgame::rank_moves(board, available_moves, state.use_full_endgames) {
         record_zero_node_root_result(state);
-        report_exact_endgame(board, config, &ranked, line_count);
+        report_exact_endgame(board, config, &ranked, line_count, state.use_full_endgames);
         return Some(ranked[0].0);
     }
 
@@ -641,12 +793,16 @@ pub fn simple_search_multipv(
     }
 
     let drawn = board.is_theoretical_draw();
-    if !drawn {
-        if let Some(best_move) =
-            resolve_endgame_root(board, state, config, &available_moves, line_count, stop)
-        {
-            return Some(best_move);
-        }
+    if let Some(best_move) = resolve_endgame_root(
+        board,
+        state,
+        config,
+        &available_moves,
+        line_count,
+        drawn,
+        stop,
+    ) {
+        return Some(best_move);
     }
 
     let mut root_can_draw = false;
@@ -660,7 +816,7 @@ pub fn simple_search_multipv(
                     .into_iter()
                     .map(|(mv, score)| (mv, score.unwrap_or(0)))
                     .collect();
-                report_exact_endgame(board, config, &scores, line_count);
+                report_exact_endgame(board, config, &scores, line_count, state.use_full_endgames);
             }
             return Some(fallback);
         }
@@ -672,7 +828,8 @@ pub fn simple_search_multipv(
         available_moves.extend(ranked.into_iter().filter_map(|(mv, score)| {
             (!root_can_draw || mv == fallback || score.is_none()).then_some(mv)
         }));
-        root_moves_restricted |= available_moves.len() < total;
+        // A score from a different game history cannot settle a claimable root.
+        root_moves_restricted |= drawn || available_moves.len() < total;
     }
 
     // Give helper workers different starting move orders and depths so
@@ -706,6 +863,7 @@ pub fn simple_search_multipv(
         static_eval: [0; MAX_PLY],
         previous_move: [EMPTY_MOVE; MAX_PLY],
         previous_piece: [None; MAX_PLY],
+        cut_node: [false; MAX_PLY + 1],
         line,
         info_callback: config.info_callback.clone(),
         root_moves: available_moves,
@@ -720,6 +878,7 @@ pub fn simple_search_multipv(
 
     let result = ctx.iterative_deepening(first_depth, max_depth, line_count);
 
+    ctx.state.accumulator_storage = [ctx.acc_stack.storage, ctx.static_acc_stack.storage];
     ctx.state.stats.nodes = ctx.nodes;
     ctx.state.stats.total_nodes = ctx.state.stats.total_nodes.saturating_add(ctx.nodes);
 

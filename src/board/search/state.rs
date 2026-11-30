@@ -5,7 +5,8 @@ use crate::tt::TranspositionTable;
 
 use super::constants::SCORE_SAFE_MAX;
 use super::{SearchParams, SearchTables, DEFAULT_TT_MB};
-use crate::board::nnue::NnueNetwork;
+use crate::board::nnue::network::CompactAccumulator;
+use crate::board::nnue::{NnueAccumulator, NnueNetwork};
 use crate::board::{Board, Move};
 use crate::eval_math::{blended_eval, scaled_eval};
 
@@ -14,6 +15,7 @@ use crate::eval_math::{blended_eval, scaled_eval};
 pub struct SearchStats {
     pub nodes: u64,
     pub seldepth: u32,
+    /// Nodes accumulated since the last explicit search reset.
     pub total_nodes: u64,
     pub max_nodes: u64,
     pub tt_hits: u64,
@@ -21,9 +23,12 @@ pub struct SearchStats {
 
 impl SearchStats {
     pub fn reset_search(&mut self) {
-        self.nodes = 0;
-        self.seldepth = 0;
+        self.reset_result();
         self.total_nodes = 0;
+    }
+
+    pub(super) fn reset_result(&mut self) {
+        self.reset_iteration();
         self.tt_hits = 0;
     }
 
@@ -71,8 +76,21 @@ pub struct SearchState {
     pub nnue_static_eval_scale: i32,
     pub nnue_static_blend: i32,
     pub trace: bool,
+    pub(crate) use_full_endgames: bool,
+    pub(super) accumulator_storage: [AccumulatorStorage; 2],
     #[cfg(feature = "syzygy")]
     pub(super) syzygy: Option<Arc<super::syzygy::Tablebases>>,
+}
+
+pub(super) enum AccumulatorStorage {
+    Wide(Box<[NnueAccumulator]>),
+    Compact(Box<[CompactAccumulator]>),
+}
+
+impl Default for AccumulatorStorage {
+    fn default() -> Self {
+        Self::Wide(Box::default())
+    }
 }
 
 impl SearchState {
@@ -96,6 +114,8 @@ impl SearchState {
             nnue_static_eval_scale: 100,
             nnue_static_blend: 100,
             trace: false,
+            use_full_endgames: cfg!(feature = "full_endgames"),
+            accumulator_storage: Default::default(),
             #[cfg(feature = "syzygy")]
             syzygy: None,
         }
@@ -167,8 +187,8 @@ impl SearchState {
         Ok(())
     }
 
-    /// Discard scores learned with the previous evaluation configuration.
-    /// Call this after changing evaluation settings directly.
+    /// Discard scores learned with the previous evaluation or search settings.
+    /// Call this after changing settings directly.
     pub fn clear_evaluation_cache(&mut self) {
         self.clear_tt();
         self.tables.correction_history.reset();
@@ -183,7 +203,7 @@ impl SearchState {
     }
 
     #[inline]
-    fn hce_eval(&self, board: &Board, full: bool) -> i32 {
+    pub(crate) fn hce_eval(&self, board: &Board, full: bool) -> i32 {
         if !full {
             board.evaluate_simple()
         } else if self.hce_options.use_tuned {
@@ -207,7 +227,7 @@ impl SearchState {
             .filter(|_| self.nnue_static_blend > 0)
     }
 
-    pub(super) fn uses_main_evaluator_for_pruning(&self) -> bool {
+    pub(crate) fn uses_main_evaluator_for_pruning(&self) -> bool {
         // A loaded static file owns this preference even at a zero blend.
         self.static_eval_options.nnue_pure
             && self.tables.static_nnue.is_none()
@@ -217,14 +237,12 @@ impl SearchState {
     #[inline]
     fn evaluate_blend(
         &self,
-        board: &Board,
-        full_hce: bool,
         network: Option<&NnueNetwork>,
         scale: i32,
         blend: i32,
+        hce: impl FnOnce() -> i32,
         nnue_score: impl FnOnce(&NnueNetwork) -> i32,
     ) -> i32 {
-        let hce = || self.hce_eval(board, full_hce);
         let score = if let Some(network) = network {
             let nnue = scaled_eval(nnue_score(network), scale);
             if blend >= 100 {
@@ -239,17 +257,28 @@ impl SearchState {
     }
 
     #[inline]
-    pub(super) fn evaluate_main(
+    pub(crate) fn evaluate_main(
         &self,
         board: &Board,
         nnue_score: impl FnOnce(&NnueNetwork) -> i32,
     ) -> i32 {
+        self.evaluate_main_with_hce(
+            || self.hce_eval(board, self.hce_options.use_full),
+            nnue_score,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn evaluate_main_with_hce(
+        &self,
+        hce: impl FnOnce() -> i32,
+        nnue_score: impl FnOnce(&NnueNetwork) -> i32,
+    ) -> i32 {
         self.evaluate_blend(
-            board,
-            self.hce_options.use_full,
             self.active_main_nnue(),
             self.nnue_eval_scale,
             self.nnue_hce_blend,
+            hce,
             nnue_score,
         )
     }
@@ -265,11 +294,10 @@ impl SearchState {
             self.evaluate_main(board, main_nnue_score)
         } else {
             self.evaluate_blend(
-                board,
-                self.static_eval_options.use_full_hce,
                 self.active_static_nnue(),
                 self.nnue_static_eval_scale,
                 self.nnue_static_blend,
+                || self.hce_eval(board, self.static_eval_options.use_full_hce),
                 static_nnue_score,
             )
         }
@@ -318,6 +346,7 @@ impl SearchState {
         self.tables.history.decay();
         self.tables.continuation_history.decay();
         self.tables.countermove_history.decay();
+        self.tables.follow_history.decay();
     }
 
     fn reset_search_state(&mut self) {
@@ -342,6 +371,7 @@ impl SearchState {
         self.tables.countermove_history.reset();
         self.tables.capture_history.reset();
         self.tables.correction_history.reset();
+        self.tables.follow_history.reset();
     }
 
     pub fn set_max_nodes(&mut self, max_nodes: u64) {
@@ -362,7 +392,10 @@ impl SearchState {
     }
 
     pub fn set_params(&mut self, params: SearchParams) {
-        self.params = params;
+        if self.params != params {
+            self.params = params;
+            self.clear_evaluation_cache();
+        }
     }
 
     #[must_use]

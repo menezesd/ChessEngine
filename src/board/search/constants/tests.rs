@@ -29,10 +29,10 @@ fn test_move_ordering_priorities() {
 }
 
 #[test]
-fn test_lmr_threshold() {
-    // LMR threshold should be between counter and killer scores
-    assert!(LMR_SCORE_THRESHOLD < COUNTER_SCORE);
-    assert!(LMR_SCORE_THRESHOLD > 0);
+fn test_lmr_history_divisor() {
+    // A history-saturated quiet move adjusts the reduction by at most two plies.
+    assert!(LMR_HISTORY_DIVISOR > 0);
+    assert!(2 * LMR_HISTORY_DIVISOR <= 16_000);
 }
 
 #[test]

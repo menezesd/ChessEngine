@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 default = ["embedded_nnue"]
 embedded_nnue = []
+full_endgames = []
 serde = ["dep:serde"]
 logging = [] # Kept for existing build commands.
 syzygy = ["dep:fathom-syzygy-sys"]

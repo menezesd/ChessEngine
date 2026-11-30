@@ -1,10 +1,10 @@
 use crate::board::error::SanError;
 use crate::board::{Board, Move, Piece, Square};
 
-struct SanMoveParts {
+struct SanMoveParts<'a> {
     disambig_file: Option<usize>,
     disambig_rank: Option<usize>,
-    dest_notation: String,
+    dest_notation: &'a str,
     promotion: Option<Piece>,
     capture_marker: bool,
 }
@@ -39,23 +39,18 @@ impl Board {
 
         let parts = Board::parse_san_move_str(rest)?;
 
-        if parts.dest_notation.len() != 2 {
-            return Err(SanError::InvalidSquare {
-                notation: parts.dest_notation,
-            });
-        }
         let dest = parts
             .dest_notation
             .parse::<Square>()
             .map_err(|_| SanError::InvalidSquare {
-                notation: parts.dest_notation.clone(),
+                notation: parts.dest_notation.to_owned(),
             })?;
 
         self.find_san_move(piece, dest, &parts, san)
     }
 
     /// Parse SAN components after the piece letter.
-    fn parse_san_move_str(san: &str) -> Result<SanMoveParts, SanError> {
+    fn parse_san_move_str(san: &str) -> Result<SanMoveParts<'_>, SanError> {
         let invalid_square = || SanError::InvalidSquare {
             notation: san.to_string(),
         };
@@ -105,53 +100,42 @@ impl Board {
         Ok(SanMoveParts {
             disambig_file,
             disambig_rank,
-            dest_notation: dest.to_string(),
+            dest_notation: dest,
             promotion,
             capture_marker,
         })
     }
 
     /// Find the castling move.
-    fn find_castling_move(&mut self, kingside: bool) -> Result<Move, SanError> {
-        let moves = self.generate_moves();
-        for mv in &moves {
-            if mv.is_castling() {
-                if kingside && mv.is_castle_kingside() {
-                    return Ok(*mv);
-                }
-                if !kingside && mv.is_castle_queenside() {
-                    return Ok(*mv);
-                }
-            }
-        }
-        Err(SanError::NoMatchingMove {
-            san: if kingside { "O-O" } else { "O-O-O" }.to_string(),
-        })
+    fn find_castling_move(&self, kingside: bool) -> Result<Move, SanError> {
+        let rank = self.side_to_move().back_rank();
+        let from = Square::new(rank, 4);
+        let to = Square::new(rank, if kingside { 6 } else { 2 });
+        self.legal_move_at(from, to, None)
+            .filter(|mv| mv.is_castling())
+            .ok_or_else(|| SanError::NoMatchingMove {
+                san: if kingside { "O-O" } else { "O-O-O" }.to_string(),
+            })
     }
 
     /// Find the move matching the parsed SAN components.
     fn find_san_move(
-        &mut self,
+        &self,
         piece: Piece,
         dest: Square,
-        parts: &SanMoveParts,
+        parts: &SanMoveParts<'_>,
         san: &str,
     ) -> Result<Move, SanError> {
-        let moves = self.generate_moves();
-        let mut matching: Vec<Move> = Vec::new();
-
-        for mv in &moves {
-            if mv.to() != dest {
+        let mut matching = None;
+        for from in self.pieces_of(self.side_to_move(), piece).iter() {
+            if parts.disambig_file.is_some_and(|file| from.file() != file)
+                || parts.disambig_rank.is_some_and(|rank| from.rank() != rank)
+            {
                 continue;
             }
-
-            if self.piece_on(mv.from()) != Some(piece) {
+            let Some(mv) = self.legal_move_at(from, dest, parts.promotion) else {
                 continue;
-            }
-
-            if mv.promotion() != parts.promotion {
-                continue;
-            }
+            };
 
             // A written 'x' must describe a capture.  Its omission is
             // tolerated, matching Crafty's relaxed algebraic parser (for
@@ -160,29 +144,15 @@ impl Board {
                 continue;
             }
 
-            if let Some(file) = parts.disambig_file {
-                if mv.from().file() != file {
-                    continue;
-                }
+            if matching.replace(mv).is_some() {
+                return Err(SanError::AmbiguousMove {
+                    san: san.to_string(),
+                });
             }
-            if let Some(rank) = parts.disambig_rank {
-                if mv.from().rank() != rank {
-                    continue;
-                }
-            }
-
-            matching.push(*mv);
         }
-
-        match matching.len() {
-            0 => Err(SanError::NoMatchingMove {
-                san: san.to_string(),
-            }),
-            1 => Ok(matching[0]),
-            _ => Err(SanError::AmbiguousMove {
-                san: san.to_string(),
-            }),
-        }
+        matching.ok_or_else(|| SanError::NoMatchingMove {
+            san: san.to_string(),
+        })
     }
 
     /// Parse a SAN move and make it on the board in one call.

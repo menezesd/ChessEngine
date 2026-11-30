@@ -8,12 +8,13 @@ use crate::board::search::constants::{
 use crate::board::{Move, EMPTY_MOVE, MAX_PLY};
 use crate::tt::BoundType;
 
-// Upper bound on plies reached by any normal root search. Even if every
-// move is reversible, a clock below this cutoff cannot reach fifty moves.
-pub(super) const TT_EARLY_CLOCK_LIMIT: u32 = FIFTY_MOVE_RULE_HALFMOVES
+// Reserve the ply that quiescence searches at 99 halfmoves even after its
+// depth cap. Below this cutoff the search cannot reach the fifty-move claim.
+const TT_EARLY_CLOCK_LIMIT: u32 = FIFTY_MOVE_RULE_HALFMOVES
     - DEFAULT_MAX_DEPTH
     - PV_EXTENSION_PLIES
-    - (MAX_QSEARCH_DEPTH + QSEARCH_CHECK_EXTENSION) as u32;
+    - (MAX_QSEARCH_DEPTH + QSEARCH_CHECK_EXTENSION) as u32
+    - 1;
 
 /// Convert a root-relative mate score into a TT-relative score.
 ///

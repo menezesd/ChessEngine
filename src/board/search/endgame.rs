@@ -1,21 +1,31 @@
 //! Exact endgame probes for selected three- and four-piece positions.
 
+#[cfg(feature = "full_endgames")]
+mod full;
 mod index;
 
+use std::cmp::Reverse;
+use std::fmt::Write;
+
 use self::index::{
-    clock_entry, major_index, palette_width, pawn_index, square_color, MinorMaterial,
-    MinorPosition, RookPawnPosition, RookPosition, BISHOP_KNIGHT_BLOCK_SIZE,
-    BISHOP_PAIR_BLOCK_SIZE, CLOCK_DISTANCE_MASK, CLOCK_STATE_SHIFT, KNIGHT_PAIR_DISTANCE_BITS,
-    MAJOR_POSITION_COUNT, NO_WIN, PAWN_POSITION_COUNT, ROOK_BISHOP_BLOCK_SIZE,
-    ROOK_KNIGHT_BLOCK_SIZE, ROOK_PAWN_BLOCK_SIZE, ROOK_PAWN_POSITION_COUNT, ROOK_POSITION_COUNT,
-    ROOK_QUEEN_BLOCK_SIZE, ROOK_ROOK_BLOCK_SIZE, THREE_PIECE_LENGTH,
+    clock_entry, major_index, pawn_index, read_packed_offset, rook_square_fastest, square_color,
+    turn_grouped_index, MajorPairPosition, MajorPawnPosition, MinorMaterial, MinorPosition,
+    BISHOP_KNIGHT_BLOCK_SIZE, BISHOP_PAIR_BLOCK_SIZE, CLOCK_DISTANCE_MASK, CLOCK_STATE_SHIFT,
+    CONVERSION_MATE_IN_ONE, KNIGHT_PAIR_DISTANCE_BITS, MAJOR_PAIR_POSITION_COUNT,
+    MAJOR_POSITION_COUNT, NO_WIN, PACKED_OFFSET_BYTES, PACKED_PALETTE_BITS, PACKED_PALETTE_MASK,
+    PAWN_DISTANCE_BLOCK_SIZE, PAWN_DISTANCE_PALETTE_SIZE, PAWN_POSITION_COUNT,
+    QUEEN_MATE_BLOCK_SIZE, QUEEN_PAWN_BLOCK_SIZE, QUEEN_PAWN_POSITION_COUNT,
+    ROOK_BISHOP_BLOCK_SIZE, ROOK_KNIGHT_BLOCK_SIZE, ROOK_MATE_BLOCK_SIZE, ROOK_PAWN_BLOCK_SIZE,
+    ROOK_PAWN_POSITION_COUNT, ROOK_QUEEN_BLOCK_SIZE, ROOK_ROOK_BLOCK_SIZE,
 };
 use super::MATE_SCORE;
 use crate::board::attack_tables::{bishop_attacks, rook_attacks, KING_ATTACKS, PAWN_ATTACKS};
 use crate::board::draw::{FIFTY_MOVE_RULE_HALFMOVES, THREEFOLD_REPETITION_COUNT};
 use crate::board::{Board, Color, Move, MoveList, Piece, MAX_PLY};
 
-const TABLE: &[u8; THREE_PIECE_LENGTH] = include_bytes!(concat!(env!("OUT_DIR"), "/endgames.bin"));
+const PAWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-pawn.bin"));
+const QUEEN_MATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-queen-mate.bin"));
+const ROOK_MATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-rook-mate.bin"));
 const PAWN_CLOCK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-clock.bin"));
 const BISHOP_KNIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-bishop-knight.bin"));
 const BISHOP_PAIR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-bishop-pair.bin"));
@@ -25,6 +35,11 @@ const ROOK_BISHOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-roo
 const ROOK_ROOK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-rook-rook.bin"));
 const ROOK_QUEEN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-rook-queen.bin"));
 const ROOK_PAWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-rook-pawn.bin"));
+const QUEEN_PAWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/endgame-queen-pawn.bin"));
+const QUEEN_PAWN_PROMOTIONS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/endgame-queen-pawn-promotions.bin"
+));
 const WINNING_SCORE: i32 = 1_000;
 
 pub(super) enum Outcome {
@@ -58,15 +73,32 @@ impl Outcome {
 
 /// Probe the exact result under the fifty-move rule. A pawn move can
 /// preserve a win even when the fastest unbounded mate exceeds the clock.
-pub(super) fn probe(board: &Board) -> Option<Outcome> {
+pub(super) fn probe(board: &Board, full_tables: bool) -> Option<Outcome> {
+    #[cfg(not(feature = "full_endgames"))]
+    let _ = full_tables;
     if board.castling_rights != 0 {
         return None;
     }
     match board.all_occupied.popcount() {
         3 => probe_three_piece(board),
-        4 => probe_minor_pair(board)
-            .or_else(|| probe_rook_ending(board))
-            .or_else(|| probe_rook_pawn_fortress(board)),
+        4 => {
+            let core = if !board.all_pieces_of_type(Piece::Rook).is_empty() {
+                probe_rook_ending(board)
+            } else if !board.all_pieces_of_type(Piece::Queen).is_empty() {
+                probe_queen_pawn(board)
+            } else if !board.all_pieces_of_type(Piece::Pawn).is_empty() {
+                None
+            } else {
+                probe_minor_pair(board)
+            };
+            #[cfg(feature = "full_endgames")]
+            let core = if full_tables {
+                core.or_else(|| full::probe(board))
+            } else {
+                core
+            };
+            core.or_else(|| probe_rook_pawn_fortress(board))
+        }
         _ => None,
     }
 }
@@ -122,35 +154,48 @@ fn probe_rook_ending(board: &Board) -> Option<Outcome> {
     let turn = usize::from(to_move == rook_side);
     let index = if material == Piece::Pawn {
         let flip = if other_side == Color::White { 56 } else { 0 };
-        let index = RookPawnPosition {
+        let index = MajorPawnPosition {
             kings: kings.map(|king| king ^ flip),
             pawn: other.index() ^ flip,
-            rook: rook.index() ^ flip,
+            major: rook.index() ^ flip,
             turn,
         }
         .index();
         debug_assert!(index < ROOK_PAWN_POSITION_COUNT);
         index
     } else {
-        let index = RookPosition {
+        let position = MajorPairPosition {
             kings,
             pieces: [other.index(), rook.index()],
             turn,
-        }
-        .index();
-        debug_assert!(index < ROOK_POSITION_COUNT);
-        if shared_material {
-            index / 2
-        } else {
-            index
+        };
+        match material {
+            Piece::Rook => rook_square_fastest(position.same_material_index(), false),
+            Piece::Bishop => rook_square_fastest(position.index(), true),
+            Piece::Knight => turn_grouped_index(
+                rook_square_fastest(position.index(), true),
+                MAJOR_PAIR_POSITION_COUNT,
+            ),
+            _ => turn_grouped_index(position.index(), MAJOR_PAIR_POSITION_COUNT),
         }
     };
-    let distance = packed_distance(table, index, block_size);
-    let plies = distance.unsigned_abs().saturating_sub(1);
-    if distance == 0 || plies > remaining_plies(board) {
-        return Some(Outcome::Draw);
+    Some(conversion_outcome(
+        board,
+        packed_value(table, index, block_size) as i8,
+    ))
+}
+
+fn conversion_outcome(board: &Board, distance: i8) -> Outcome {
+    let to_move = board.side_to_move();
+    let budget = remaining_plies(board);
+    if distance == CONVERSION_MATE_IN_ONE {
+        return outcome(to_move, if budget > 0 { 1 } else { NO_WIN });
     }
-    Some(if distance == -1 {
+    let plies = distance.unsigned_abs().saturating_sub(1);
+    if distance == 0 || plies > budget {
+        return Outcome::Draw;
+    }
+    if distance == -1 {
         Outcome::Win {
             side: to_move.opponent(),
             mate_plies: 0,
@@ -162,22 +207,85 @@ fn probe_rook_ending(board: &Board) -> Option<Outcome> {
             to_move.opponent()
         };
         Outcome::Conversion { side, plies }
-    })
+    }
 }
 
-fn packed_distance(table: &[u8], index: usize, block_size: usize) -> i8 {
-    let offset = index / block_size * 4;
-    let start = u32::from_le_bytes(table[offset..][..4].try_into().unwrap()) as usize;
-    let count = table[start];
-    if count == 1 {
-        return table[start + 1] as i8;
+fn queen_pawn_index(board: &Board) -> Option<usize> {
+    if board.castling_rights != 0 || board.all_occupied.popcount() != 4 {
+        return None;
     }
-    let width = palette_width(count);
-    let bit = (index % block_size) * width;
-    let offset = start + 1 + usize::from(count) + bit / 8;
-    let word = u16::from_le_bytes([table[offset], table[offset + 1]]);
-    let selected = usize::from((word >> (bit % 8)) & ((1 << width) - 1));
-    table[start + 1 + selected] as i8
+    let pawn = board.all_pieces_of_type(Piece::Pawn).iter().next()?;
+    let pawn_side = board.color_on(pawn)?;
+    let queen_side = pawn_side.opponent();
+    let queen = board.pieces_of(queen_side, Piece::Queen).iter().next()?;
+    let flip = if pawn_side == Color::White { 56 } else { 0 };
+    let pawn = pawn.index() ^ flip;
+    if board.piece_count(pawn_side, Piece::King) != 1
+        || board.piece_count(queen_side, Piece::King) != 1
+    {
+        return None;
+    }
+    let position = MajorPawnPosition {
+        kings: [
+            board.find_king(pawn_side).index() ^ flip,
+            board.find_king(queen_side).index() ^ flip,
+        ],
+        pawn,
+        major: queen.index() ^ flip,
+        turn: usize::from(board.side_to_move() == queen_side),
+    };
+    let index = position.queen_index()?;
+    (!board.is_in_check(board.side_to_move().opponent())).then_some(index)
+}
+
+fn probe_queen_pawn(board: &Board) -> Option<Outcome> {
+    let index = turn_grouped_index(queen_pawn_index(board)?, QUEEN_PAWN_POSITION_COUNT);
+    let distance = packed_value(QUEEN_PAWN, index, QUEEN_PAWN_BLOCK_SIZE) as i8;
+    Some(conversion_outcome(board, distance))
+}
+
+pub(super) fn quiet_promotion_outcomes(board: &Board, moves: &[Move]) -> Option<u8> {
+    if !moves.iter().any(|mv| mv.is_promotion() && !mv.is_capture()) {
+        return None;
+    }
+    let index = queen_pawn_index(board)?;
+    debug_assert_eq!(index % 2, 0, "a legal promotion implies pawn to move");
+    Some(packed_value(
+        QUEEN_PAWN_PROMOTIONS,
+        index / 2,
+        QUEEN_PAWN_BLOCK_SIZE,
+    ))
+}
+
+pub(super) fn quiet_promotion_score(outcomes: Option<u8>, mv: Move) -> Option<i32> {
+    let outcomes = outcomes?;
+    if mv.is_capture() {
+        return None;
+    }
+    let place = match mv.promotion()? {
+        Piece::Knight => 27,
+        Piece::Bishop => 9,
+        Piece::Rook => 3,
+        Piece::Queen => 1,
+        _ => return None,
+    };
+    Some((i32::from((outcomes / place) % 3) - 1) * WINNING_SCORE)
+}
+
+fn packed_value(table: &[u8], index: usize, block_size: usize) -> u8 {
+    let block = index >> block_size.trailing_zeros();
+    let start = read_packed_offset(table, block * PACKED_OFFSET_BYTES);
+    let header = read_packed_offset(table, start);
+    let palette = header & PACKED_PALETTE_MASK;
+    let width = header >> PACKED_PALETTE_BITS;
+    if width == 0 {
+        return table[palette];
+    }
+    let bit = (index & (block_size - 1)) * width;
+    let offset = start + PACKED_OFFSET_BYTES + bit / 8;
+    let word = usize::from(u16::from_le_bytes([table[offset], table[offset + 1]]));
+    let selected = (word >> (bit % 8)) & ((1 << width) - 1);
+    table[palette + selected]
 }
 
 fn probe_three_piece(board: &Board) -> Option<Outcome> {
@@ -227,9 +335,14 @@ fn probe_three_piece(board: &Board) -> Option<Outcome> {
         }
         Piece::Pawn => return None,
         Piece::Queen | Piece::Rook => {
-            let start =
-                PAWN_POSITION_COUNT * 2 + usize::from(piece == Piece::Rook) * MAJOR_POSITION_COUNT;
-            let distance = TABLE[start + major_index(king, defender, square_idx, attacking)];
+            let (table, block_size) = if piece == Piece::Rook {
+                (ROOK_MATE, ROOK_MATE_BLOCK_SIZE)
+            } else {
+                (QUEEN_MATE, QUEEN_MATE_BLOCK_SIZE)
+            };
+            let index = major_index(king, defender, square_idx, attacking);
+            let grouped = turn_grouped_index(index, MAJOR_POSITION_COUNT);
+            let distance = packed_value(table, grouped, block_size);
             if distance <= budget {
                 distance
             } else {
@@ -247,10 +360,13 @@ fn remaining_plies(board: &Board) -> u8 {
 }
 
 fn pawn_distance(index: usize, budget: u8) -> u8 {
-    if TABLE[index * 2 + 1] > budget {
+    let (palette, codes) = PAWN.split_at(PAWN_DISTANCE_PALETTE_SIZE * 2);
+    let grouped = turn_grouped_index(index, PAWN_POSITION_COUNT);
+    let code = packed_value(codes, grouped, PAWN_DISTANCE_BLOCK_SIZE);
+    let [mate, requirement] = palette.as_chunks::<2>().0[usize::from(code)];
+    if requirement > budget {
         return NO_WIN;
     }
-    let mate = TABLE[index * 2];
     if mate <= budget {
         return mate;
     }
@@ -342,8 +458,8 @@ fn minor_pair_distance(state: MinorPosition, material: MinorMaterial) -> u8 {
                 });
         }
     };
-    let grouped = index / 2 + usize::from(state.attacking) * (material.position_count() / 2);
-    packed_distance(table, grouped, block_size) as u8
+    let grouped = turn_grouped_index(index, material.position_count());
+    packed_value(table, grouped, block_size)
 }
 
 /// A bare king in a rook pawn's promotion corner can hold against a
@@ -382,8 +498,13 @@ fn outcome(side: Color, mate_plies: u8) -> Outcome {
 
 /// Score a supported ending and account for a defender's immediate
 /// repetition claim from the actual game history.
-pub(super) fn score(board: &mut Board, ply: usize, legal_history: bool) -> Option<i32> {
-    let score = probe(board)?.score(board.side_to_move(), ply);
+pub(super) fn score(
+    board: &mut Board,
+    ply: usize,
+    legal_history: bool,
+    full_tables: bool,
+) -> Option<i32> {
+    let score = probe(board, full_tables)?.score(board.side_to_move(), ply);
     if score < 0
         && legal_history
         && board.halfmove_clock() >= 3
@@ -401,21 +522,27 @@ pub(super) fn can_claim_repetition(board: &mut Board) -> bool {
 }
 
 pub(super) fn can_claim_repetition_in_line(board: &mut Board, line: &[u64]) -> bool {
-    board.generate_moves().into_iter().any(|mv| {
-        let undo = board.make_move(mv);
-        let hash = board.hash();
-        let repeated = board
-            .repetition_counts
-            .get(hash)
-            .saturating_add(line.iter().filter(|&&prior| prior == hash).count() as u32)
-            >= THREEFOLD_REPETITION_COUNT;
-        board.unmake_move(mv, undo);
-        repeated
-    })
+    board
+        .generate_moves()
+        .into_iter()
+        .any(|mv| repeats_after(board, mv, line))
+}
+
+pub(super) fn repeats_after(board: &mut Board, mv: Move, line: &[u64]) -> bool {
+    let undo = board.make_search_move(mv);
+    let hash = board.hash();
+    // The hypothetical move is absent from the game and search history.
+    let repeated = board
+        .repetition_counts
+        .get(hash)
+        .saturating_add(line.iter().filter(|&&prior| prior == hash).count() as u32)
+        >= THREEFOLD_REPETITION_COUNT - 1;
+    board.unmake_move(mv, undo);
+    repeated
 }
 
 /// Can a quiet check force a winning capture or immediate mate?
-pub(super) fn refuted_by_quiet_check(board: &mut Board) -> bool {
+pub(super) fn refuted_by_quiet_check(board: &mut Board, full_tables: bool) -> bool {
     if board.all_occupied.popcount() != 5 {
         return false;
     }
@@ -430,7 +557,7 @@ pub(super) fn refuted_by_quiet_check(board: &mut Board) -> bool {
                 board.generate_evasions_into(&mut evasions);
                 evasions.into_iter().all(|evasion| {
                     let undo = board.make_move(evasion);
-                    let win = has_winning_capture(board);
+                    let win = has_winning_capture(board, full_tables);
                     board.unmake_move(evasion, undo);
                     win
                 })
@@ -442,70 +569,95 @@ pub(super) fn refuted_by_quiet_check(board: &mut Board) -> bool {
         })
 }
 
-fn has_winning_capture(board: &mut Board) -> bool {
+fn has_winning_capture(board: &mut Board, full_tables: bool) -> bool {
     let mut moves = MoveList::new();
     board.generate_tactical_moves_into(&mut moves);
     moves.into_iter().filter(|mv| mv.is_capture()).any(|mv| {
         let undo = board.make_move(mv);
-        let win = board.is_checkmate() || score(board, 0, true).is_some_and(|score| score < 0);
+        let win = board.is_checkmate()
+            || score(board, 0, true, full_tables).is_some_and(|score| score < 0);
         board.unmake_move(mv, undo);
         win
     })
 }
 
 /// Rank by exact outcome, then by mate distance.
-pub(super) fn rank_moves(board: &mut Board, moves: &[Move]) -> Option<Vec<(Move, i32)>> {
-    probe(board)?;
-    let mut ranked = Vec::with_capacity(moves.len());
-    for &mv in moves {
-        let undo = board.make_move(mv);
-        let score = if board.is_checkmate() {
-            MATE_SCORE - 1
-        } else if board.is_theoretical_draw() {
-            0
-        } else {
-            score(board, 1, true).map_or(0, |score| -score)
-        };
-        // A pawn advance can preserve the same material class. Rank that
-        // reset ahead of a quiet move whose next reset is still to come.
-        let score = if board.halfmove_clock() == 0 && score.abs() <= WINNING_SCORE {
-            score.signum() * WINNING_SCORE
-        } else {
-            score
-        };
-        board.unmake_move(mv, undo);
-        ranked.push((mv, score));
-    }
-    ranked.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
+pub(super) fn rank_moves(
+    board: &mut Board,
+    moves: &[Move],
+    full_tables: bool,
+) -> Option<Vec<(Move, i32)>> {
+    probe(board, full_tables)?;
+    let promotions = quiet_promotion_outcomes(board, moves);
+    let mut ranked: Vec<_> = moves
+        .iter()
+        .map(|&mv| (mv, rank_move(board, mv, promotions, full_tables)))
+        .collect();
+    ranked.sort_by_key(|&(_, score)| Reverse(score));
     Some(ranked)
 }
 
-pub(super) fn best_reply(board: &mut Board) -> Option<Move> {
-    if probe(board).is_none() || board.is_theoretical_draw() {
+fn rank_move(board: &mut Board, mv: Move, promotions: Option<u8>, full_tables: bool) -> i32 {
+    let undo = board.make_move(mv);
+    let score = if board.is_checkmate() {
+        MATE_SCORE - 1
+    } else if board.is_theoretical_draw() {
+        0
+    } else {
+        score(board, 1, true, full_tables)
+            .map(|score| -score)
+            .or_else(|| quiet_promotion_score(promotions, mv))
+            .unwrap_or(0)
+    };
+    #[cfg(feature = "full_endgames")]
+    let score = if full_tables {
+        full::refine_mate_score(board, score)
+    } else {
+        score
+    };
+    let reset = board.halfmove_clock() == 0;
+    board.unmake_move(mv, undo);
+    // Rank a reset ahead of a quiet move whose next reset is still to come.
+    if reset && score.abs() <= WINNING_SCORE {
+        score.signum() * WINNING_SCORE
+    } else {
+        score
+    }
+}
+
+pub(super) fn best_reply(board: &mut Board, full_tables: bool) -> Option<Move> {
+    probe(board, full_tables)?;
+    if board.is_theoretical_draw() {
         return None;
     }
     let moves = board.generate_moves();
-    rank_moves(board, moves.as_slice())?
-        .first()
-        .map(|&(mv, _)| mv)
+    let promotions = quiet_promotion_outcomes(board, moves.as_slice());
+    moves
+        .into_iter()
+        .min_by_key(|&mv| Reverse(rank_move(board, mv, promotions, full_tables)))
 }
 
 /// Follow the table's optimal replies to the advertised mate.
-pub(super) fn mate_line(board: &mut Board, first: Move, length: usize) -> String {
+pub(super) fn mate_line(
+    board: &mut Board,
+    first: Move,
+    length: usize,
+    full_tables: bool,
+) -> String {
     let mut line = Vec::with_capacity(length);
+    let mut pv = String::with_capacity(length * 6);
     let mut next = Some(first);
     while let Some(mv) = next {
+        if !pv.is_empty() {
+            pv.push(' ');
+        }
+        write!(pv, "{mv}").unwrap();
         line.push((mv, board.make_move(mv)));
         if line.len() >= length {
             break;
         }
-        next = best_reply(board);
+        next = best_reply(board, full_tables);
     }
-    let pv = line
-        .iter()
-        .map(|(mv, _)| mv.to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
     for (mv, undo) in line.into_iter().rev() {
         board.unmake_move(mv, undo);
     }
@@ -515,6 +667,16 @@ pub(super) fn mate_line(board: &mut Board, first: Move, length: usize) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe(board: &Board) -> Option<Outcome> {
+        super::probe(board, false)
+    }
+    fn rank_moves(board: &mut Board, moves: &[Move]) -> Option<Vec<(Move, i32)>> {
+        super::rank_moves(board, moves, false)
+    }
+    fn mate_line(board: &mut Board, first: Move, length: usize) -> String {
+        super::mate_line(board, first, length, false)
+    }
     use crate::board::search::{search, SearchConfig, SearchState};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
@@ -692,6 +854,31 @@ mod tests {
             probe(&terminal).unwrap().score(Color::Black, 0),
             -MATE_SCORE
         );
+    }
+
+    #[test]
+    fn queen_pawn_table_ranks_each_quiet_promotion() {
+        let mut board = Board::from_fen("8/8/8/8/8/1K6/2p1Q3/k7 b - - 0 1");
+        let moves =
+            ["c2c1q", "c2c1r", "c2c1b", "c2c1n"].map(|text| board.parse_move(text).unwrap());
+        let ranked = rank_moves(&mut board, &moves).unwrap();
+        assert_eq!(ranked[0], (moves[3], 0));
+        assert!(ranked[1..].iter().all(|&(_, score)| score < 0));
+    }
+
+    #[test]
+    fn queen_pawn_conversion_uses_the_fifty_move_clock() {
+        let position = "8/8/8/8/8/8/p2Q4/k2K4 b - -";
+        let before = Board::from_fen(&format!("{position} 98 1"));
+        let after = Board::from_fen(&format!("{position} 99 1"));
+        assert!(matches!(
+            probe(&before),
+            Some(Outcome::Conversion {
+                side: Color::White,
+                plies: 2
+            })
+        ));
+        assert!(matches!(probe(&after), Some(Outcome::Draw)));
     }
 
     #[test]

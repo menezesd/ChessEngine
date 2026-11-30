@@ -33,11 +33,15 @@ fn assign_if_parsed<T: std::str::FromStr>(target: &mut Option<T>, value: Option<
 /// budget. Keep that as an explicit zero clock instead of dropping the
 /// timing information entirely.
 fn assign_clamped_clock(target: &mut Option<u64>, value: Option<&str>) -> bool {
-    let Some(parsed) = parsed_value::<i64>(value) else {
+    let Some(parsed) = parsed_value::<u64>(value).or_else(|| {
+        parsed_value::<i64>(value)
+            .filter(|&clock| clock < 0)
+            .map(|_| 0)
+    }) else {
         return false;
     };
 
-    *target = Some(u64::try_from(parsed.max(0)).unwrap_or_default());
+    *target = Some(parsed);
     true
 }
 
@@ -47,7 +51,7 @@ fn assign_numeric_param(params: &mut GoParams, name: &str, value: Option<&str>) 
         "btime" => assign_clamped_clock(&mut params.btime, value),
         "winc" => assign_clamped_clock(&mut params.winc, value),
         "binc" => assign_clamped_clock(&mut params.binc, value),
-        "movetime" => assign_if_parsed(&mut params.movetime, value),
+        "movetime" => assign_clamped_clock(&mut params.movetime, value),
         "movestogo" => assign_if_parsed(&mut params.movestogo, value),
         "nodes" => assign_if_parsed(&mut params.nodes, value),
         "depth" => assign_if_parsed(&mut params.depth, value),

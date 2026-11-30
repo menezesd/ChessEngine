@@ -60,6 +60,7 @@ impl Board {
             UPDATE_HISTORY.then(|| self.repetition_counts.record(current_hash));
 
         UnmakeInfo {
+            moving_piece,
             captured_piece_info,
             previous_en_passant_target,
             previous_castling_rights,
@@ -104,14 +105,11 @@ impl Board {
     }
 
     fn restore_standard_move(&mut self, m: Move, color: Color, info: &UnmakeInfo) {
-        let moved_piece_at_to = self
-            .piece_at(m.to())
-            .expect("Unmake move: 'to' square empty?");
-        if m.promotion().is_some() {
-            self.remove_piece(m.to(), moved_piece_at_to.0, moved_piece_at_to.1);
+        if let Some(promoted) = m.promotion() {
+            self.remove_piece(m.to(), color, promoted);
             self.set_piece(m.from(), color, Piece::Pawn);
         } else {
-            self.relocate_piece(m.to(), m.from(), moved_piece_at_to.0, moved_piece_at_to.1);
+            self.relocate_piece(m.to(), m.from(), color, info.moving_piece);
         }
 
         if let Some((cap_col, cap_piece)) = info.captured_piece_info {

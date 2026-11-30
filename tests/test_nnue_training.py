@@ -249,23 +249,29 @@ class TrainingContractTests(unittest.TestCase):
                 self.assertEqual(batch[3][row].item(), 1 if stm else -1)
                 self.assertEqual(batch[4][row].item(), 1 if stm else 0)
 
-    def test_packaged_split_groups_duplicate_inputs_and_explicit_mirrors(self):
-        trainer = TRAINERS[3]
+    def test_validation_groups_duplicate_inputs_and_explicit_mirrors(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "positions.txt"
             path.write_text(
                 "7k/8/8/8/8/8/3Q4/K7 w - - 0 1 | 400\n"
                 "7k/8/8/8/8/8/3Q4/K7 w - - 4 6 | 430\n"
                 "k7/8/8/8/8/8/4Q3/7K w - - 2 3 | 410\n"
+                "k7/3q4/8/8/8/8/8/7K b - - 0 1 | -400\n"
+                "7k/4q3/8/8/8/8/8/K7 b - - 2 3 | -410\n"
                 "7k/8/8/8/8/8/3Q4/K7 b - - 0 1 | 400\n"
             )
-            dataset = trainer.ImprovedChessDataset([str(path)])
-            for seed in range(8):
-                train, validation = trainer.split_dataset(dataset, 0.5, seed)
-                self.assertTrue(train)
-                self.assertTrue(validation)
-                same_input = {0, 1, 2, 4, 5, 6}
-                self.assertTrue(same_input <= set(train.indices) or same_input <= set(validation.indices))
+            for trainer in (TRAINERS[1], TRAINERS[3]):
+                with self.subTest(trainer=trainer.__name__):
+                    dataset = trainer.ImprovedChessDataset([str(path)])
+                    self.assertEqual(len(dataset.positions), 6)
+                    for seed in range(8):
+                        train, validation = trainer.split_dataset(dataset, 0.5, seed)
+                        self.assertTrue(train)
+                        self.assertTrue(validation)
+                        same_input = set(range(5)) | set(range(6, 11))
+                        self.assertTrue(
+                            same_input <= set(train.indices) or same_input <= set(validation.indices)
+                        )
 
     def test_disabled_validation_selects_by_training_loss(self):
         with tempfile.TemporaryDirectory() as directory:

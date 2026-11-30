@@ -7,6 +7,7 @@ use repetition::RepetitionTable;
 
 #[derive(Clone, Copy, Debug)]
 pub struct UnmakeInfo {
+    pub(crate) moving_piece: Piece,
     pub(crate) captured_piece_info: Option<(Color, Piece)>,
     pub(crate) previous_en_passant_target: Option<Square>,
     pub(crate) previous_castling_rights: u8,

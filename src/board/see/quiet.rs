@@ -1,4 +1,6 @@
-use crate::board::attack_tables::{slider_attacks, KNIGHT_ATTACKS, PAWN_ATTACKS};
+use crate::board::attack_tables::{
+    diagonal_rays, slider_attacks, straight_rays, KNIGHT_ATTACKS, PAWN_ATTACKS,
+};
 use crate::board::{Bitboard, Board, Piece, Square};
 
 use super::SEE_VALUES;
@@ -33,23 +35,23 @@ impl Board {
             return false;
         }
 
-        if piece_value >= SEE_VALUES[Piece::Bishop.index()] {
-            let occupancy = self.all_occupied.0;
-
-            let enemy_bishops = self.opponent_pieces(color, Piece::Bishop);
-            let diag_attacks = slider_attacks(to.index(), occupancy, true);
-            if (diag_attacks & enemy_bishops.0) != 0
-                && SEE_VALUES[Piece::Bishop.index()] < piece_value
+        let square = to.index();
+        let occupancy = self.all_occupied.0;
+        if piece_value > SEE_VALUES[Piece::Bishop.index()] {
+            let bishops = self.opponent_pieces(color, Piece::Bishop).0;
+            if bishops & diagonal_rays(square) != 0
+                && bishops & slider_attacks(square, occupancy, true) != 0
             {
                 return false;
             }
+        }
 
-            if piece_value >= SEE_VALUES[Piece::Rook.index()] {
-                let enemy_rooks = self.opponent_pieces(color, Piece::Rook);
-                let straight_attacks = slider_attacks(to.index(), occupancy, false);
-                if (straight_attacks & enemy_rooks.0) != 0 {
-                    return false;
-                }
+        if piece_value >= SEE_VALUES[Piece::Rook.index()] {
+            let rooks = self.opponent_pieces(color, Piece::Rook).0;
+            if rooks & straight_rays(square) != 0
+                && rooks & slider_attacks(square, occupancy, false) != 0
+            {
+                return false;
             }
         }
 

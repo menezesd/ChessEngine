@@ -54,8 +54,8 @@ pub const KILLER3_SCORE: i32 = 7500;
 /// Counter move (quiet that refuted opponent's previous move)
 pub const COUNTER_SCORE: i32 = 5000;
 
-/// Moves with score above this are exempt from late move reductions
-pub const LMR_SCORE_THRESHOLD: i32 = 2500;
+/// Quiet-move history per ply of late-move reduction adjustment.
+pub const LMR_HISTORY_DIVISOR: i32 = 6000;
 
 // ========================================================================
 // REDUCTIONS
@@ -64,8 +64,9 @@ pub const LMR_SCORE_THRESHOLD: i32 = 2500;
 /// Default null-move reduction increment.
 pub const NULL_MOVE_BASE_REDUCTION: u32 = 2;
 
-/// Default LMR move threshold before the move-count adjustment.
-pub const LMR_IDX_BASE: usize = 3;
+/// Moves searched at full depth before late-move reductions start
+/// (one more in PV nodes).
+pub const LMR_IDX_BASE: usize = 1;
 
 /// LMR reduction table dimensions (depth x move index buckets)
 pub const LMR_TABLE_MAX_DEPTH: usize = 32;

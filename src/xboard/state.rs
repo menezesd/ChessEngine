@@ -5,10 +5,14 @@ use std::thread::JoinHandle;
 use parking_lot::Mutex;
 
 use crate::board::search::DEFAULT_MAX_DEPTH;
-use crate::board::{Board, Color, Move, SearchResult, SearchState, DEFAULT_TT_MB};
+use crate::board::{Board, Color, Move, SearchClock, SearchResult, SearchState, DEFAULT_TT_MB};
 
 /// Ponder state for background thinking.
 pub(super) struct PonderState {
+    pub(super) expected_move: Move,
+    pub(super) depth: u32,
+    pub(super) clock: Arc<SearchClock>,
+    pub(super) hit: Arc<AtomicBool>,
     /// Stop flag for the ponder search.
     pub(super) stop: Arc<AtomicBool>,
     /// Handle to the ponder thread.
@@ -87,8 +91,6 @@ impl XBoardHandler {
 
 impl Drop for XBoardHandler {
     fn drop(&mut self) {
-        self.stop_thinking();
-        self.stop_ponder();
-        self.stop_analyze();
+        self.stop_searches();
     }
 }

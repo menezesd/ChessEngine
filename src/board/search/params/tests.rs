@@ -19,6 +19,7 @@ fn test_conservative_params() {
     assert!(params.rfp_margin >= baseline.rfp_margin);
     assert!(params.lmp_min_depth >= baseline.lmp_min_depth);
     assert!(params.lmp_move_limit >= baseline.lmp_move_limit);
+    assert!(params.rfp_min_depth >= baseline.rfp_min_depth);
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn test_null_move_params() {
 fn test_lmr_params() {
     let params = SearchParams::baseline();
     // LMR should start after a few moves
-    assert!(params.lmr_min_move >= 2);
+    assert!(params.lmr_min_move >= 1);
     // LMR should require some minimum depth
     assert!(params.lmr_min_depth >= 2);
 }

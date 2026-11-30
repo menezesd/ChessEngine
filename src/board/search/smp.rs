@@ -22,7 +22,7 @@ use super::{
     constants::{DEFAULT_MAX_DEPTH, MATE_THRESHOLD},
     SearchConfig, SearchInfoCallback, SearchResult, SearchState, SEARCH_THREAD_STACK_SIZE,
 };
-use worker::{run_worker, WorkerOutcome};
+use worker::{run_worker, run_worker_on_state, WorkerOutcome};
 pub use worker::{SharedSearchState, WorkerResult};
 
 /// Configuration for SMP search
@@ -176,7 +176,7 @@ fn extract_smp_ponder_move(
 ) -> Option<crate::board::Move> {
     best_move.and_then(|mv| {
         let mut temp_board = board.clone();
-        super::extract_ponder_move(&mut temp_board, &shared.tt, mv)
+        super::extract_ponder_move(&mut temp_board, &shared.tt, mv, shared.use_full_endgames)
     })
 }
 
@@ -196,7 +196,7 @@ pub fn smp_search(
     let mut root_board = board.clone();
 
     // Tablebase roots need a single ranking pass.
-    if num_threads == 1 || super::endgame::probe(board).is_some() {
+    if num_threads == 1 || super::endgame::probe(board, state.use_full_endgames).is_some() {
         return super::search(&mut root_board, state, config.to_search_config(), &stop);
     }
 
@@ -206,7 +206,7 @@ pub fn smp_search(
         || board.is_theoretical_draw()
         || !board.has_multiple_legal_moves()
     {
-        state.stats.reset_search();
+        state.stats.reset_result();
         let mut root_config = config.to_search_config();
         root_config.extract_ponder = root_config.info_callback.is_some();
         return super::search(&mut root_board, state, root_config, &stop);
@@ -219,7 +219,7 @@ pub fn smp_search(
 
     // Increment generation for new search
     state.generation = state.generation.wrapping_add(1);
-    state.stats.reset_search();
+    state.stats.reset_result();
 
     // Create shared state with the TT, pawn hash, and NNUE from SearchState
     let shared = Arc::new(SharedSearchState::new(
@@ -229,45 +229,53 @@ pub fn smp_search(
     ));
 
     let start = Instant::now();
-    let handles = spawn_workers(
-        board,
-        &shared,
-        &config,
-        num_threads,
-        #[cfg(feature = "syzygy")]
-        state.syzygy.as_ref(),
-    );
-
-    if handles.is_empty() {
-        state.generation = state.generation.wrapping_sub(1);
-        return super::search(&mut root_board, state, config.to_search_config(), &stop);
-    }
-
-    // Join the main worker first: it defines search completion. Helpers
-    // search one ply deeper, so without a completion signal a fixed-depth
-    // search would block here until the slowest helper finishes its deeper
-    // tree. The stop flag is created fresh for each search, so setting it
-    // cannot leak into a later search. Ponder and infinite searches must
-    // leave it untouched: the controller waits for `ponderhit` or `stop`.
-    let mut results: Vec<WorkerOutcome> = Vec::with_capacity(handles.len());
-    let mut handles = handles.into_iter();
-    if let Some(main_handle) = handles.next() {
-        if let Ok(result) = main_handle.join() {
+    let previous_total = state.stats.total_nodes;
+    #[cfg(feature = "syzygy")]
+    let syzygy = state.syzygy.clone();
+    let mut main_config = config.to_search_config();
+    main_config.node_limit = worker_node_limit(config.node_limit, 0, num_threads);
+    let results = thread::scope(|scope| {
+        // Borrow the primary state so it keeps move history across searches.
+        // The scoped worker still gives library callers a full search stack.
+        let main = thread::Builder::new()
+            .name("search-0".to_owned())
+            .stack_size(SEARCH_THREAD_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                run_worker_on_state(0, &mut root_board, state, &shared, main_config)
+            })
+            .ok()?;
+        let helpers = spawn_helpers(
+            board,
+            &shared,
+            &config,
+            num_threads,
+            #[cfg(feature = "syzygy")]
+            syzygy.as_ref(),
+        );
+        // The primary worker determines completion. The controller uses
+        // its own release flags for ponder and infinite searches.
+        let mut results = Vec::with_capacity(1 + helpers.len());
+        if let Ok(result) = main.join() {
             results.push(result);
         }
         if !config.ponder && !config.infinite {
             stop.store(true, Ordering::Relaxed);
         }
-    }
-    for handle in handles {
-        if let Ok(result) = handle.join() {
-            results.push(result);
+        for handle in helpers {
+            if let Ok(result) = handle.join() {
+                results.push(result);
+            }
         }
-    }
+        Some(results)
+    });
+    let Some(results) = results else {
+        state.generation = state.generation.wrapping_sub(1);
+        return super::search(&mut root_board, state, config.to_search_config(), &stop);
+    };
 
     // Update stats from shared counters
     state.stats.nodes = shared.total_nodes.load(Ordering::Relaxed);
-    state.stats.total_nodes = state.stats.nodes;
+    state.stats.total_nodes = previous_total.saturating_add(state.stats.nodes);
     state.stats.seldepth = shared.max_seldepth.load(Ordering::Relaxed) as u32;
     state.stats.tt_hits = results
         .iter()
@@ -299,27 +307,23 @@ pub fn smp_search(
     }
 }
 
-fn spawn_workers(
+fn spawn_helpers(
     board: &Board,
     shared: &Arc<SharedSearchState>,
     config: &SmpConfig,
     num_threads: usize,
     #[cfg(feature = "syzygy")] syzygy: Option<&Arc<super::syzygy::Tablebases>>,
 ) -> Vec<JoinHandle<WorkerOutcome>> {
-    let worker_config = config.to_search_config();
+    let mut worker_config = config.to_search_config();
+    worker_config.info_callback = None;
 
     let mut handles = Vec::new();
 
-    for worker_id in 0..num_threads {
+    for worker_id in 1..num_threads {
         let board_clone = board.clone();
         let shared_clone = Arc::clone(shared);
         let mut worker_cfg = worker_config.clone();
         worker_cfg.node_limit = worker_node_limit(config.node_limit, worker_id, num_threads);
-        // Only main worker reports info
-        if worker_id != 0 {
-            worker_cfg.info_callback = None;
-        }
-
         #[cfg(feature = "syzygy")]
         let syzygy = syzygy.cloned();
         let handle = thread::Builder::new()
@@ -353,7 +357,7 @@ fn try_syzygy(
     config: &SmpConfig,
     stop: &AtomicBool,
 ) -> Option<SearchResult> {
-    if !state.syzygy.as_ref()?.may_cover(board) {
+    if !state.syzygy.as_ref()?.may_rank_root(board) {
         return None;
     }
     let moves = board.generate_moves();
@@ -365,7 +369,7 @@ fn try_syzygy(
         stop,
     )?;
     state.generation = state.generation.wrapping_add(1);
-    state.stats.reset_search();
+    state.stats.reset_result();
     Some(SearchResult {
         best_move: Some(best_move),
         ponder_move: None,
@@ -502,6 +506,33 @@ mod tests {
             state.stats.nodes
         );
         assert_eq!(state.stats.total_nodes, state.stats.nodes);
+    }
+
+    #[test]
+    fn direct_smp_search_accumulates_nodes_across_searches_and_exact_roots() {
+        let board = Board::new();
+        let exact = Board::from_fen("7k/8/8/8/8/8/4N1N1/K7 w - - 0 1");
+        let mut state = SearchState::new(1);
+        state.stats.total_nodes = 123;
+
+        for (position, threads, solved) in [
+            (&board, 2, false),
+            (&exact, 2, true),
+            (&board, 1, false),
+            (&board, 2, false),
+        ] {
+            let before = state.stats.total_nodes;
+            let result = smp_search(
+                position,
+                &mut state,
+                SmpConfig::with_threads(threads).depth(2),
+                Arc::new(AtomicBool::new(false)),
+            );
+
+            assert!(result.best_move.is_some());
+            assert_eq!(state.stats.total_nodes, before + state.stats.nodes);
+            assert_eq!(state.stats.nodes == 0, solved);
+        }
     }
 
     #[test]

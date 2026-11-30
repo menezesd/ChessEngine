@@ -31,7 +31,7 @@ use std::time::Instant;
 use crate::tt::BoundType;
 
 use super::constants::{
-    COUNTER_SCORE, KILLER1_SCORE, KILLER2_SCORE, KILLER3_SCORE, LMR_SCORE_THRESHOLD,
+    COUNTER_SCORE, KILLER1_SCORE, KILLER2_SCORE, KILLER3_SCORE, LMR_HISTORY_DIVISOR,
     LMR_TABLE_MAX_DEPTH, LMR_TABLE_MAX_IDX, MATE_THRESHOLD, PAWN_EXTENSION_RANK_BLACK,
     PAWN_EXTENSION_RANK_WHITE, SCORE_INFINITE, SCORE_NEAR_MATE, SCORE_SAFE_MAX, TT_MOVE_SCORE,
 };
@@ -80,6 +80,9 @@ pub struct SimpleSearchContext<'a> {
     pub previous_move: [Move; MAX_PLY],
     /// Previous piece type at each ply for continuation history
     pub previous_piece: [Option<Piece>; MAX_PLY],
+    /// Whether the node at each ply is an expected cut node, set by the
+    /// parent before each child search (PV children are not).
+    cut_node: [bool; MAX_PLY + 1],
     /// Position hashes on the current search line, indexed by ply.
     line: SearchLine,
     /// Optional callback for reporting iteration info
@@ -146,6 +149,7 @@ fn test_context<'a>(
         static_eval: [0; MAX_PLY],
         previous_move: [EMPTY_MOVE; MAX_PLY],
         previous_piece: [None; MAX_PLY],
+        cut_node: [false; MAX_PLY + 1],
         line,
         info_callback: None,
         root_moves: Vec::new(),
@@ -172,6 +176,11 @@ struct NodeContext {
     tt_move: Move,
     /// Extension for the TT move (from singular extension search)
     singular_extension: u32,
+    /// One-ply reduction for a TT move that is not singular but whose
+    /// score is at least beta (alternatives also reach the singular bound).
+    tt_reduction: u32,
+    /// Expected cut node: a non-PV node whose parent expects it to fail high.
+    cut_node: bool,
 }
 
 /// Context for a single move being searched
@@ -180,7 +189,9 @@ struct MoveContext {
     move_score: i32,
     is_quiet: bool,
     gives_check: bool,
-    moving_piece: Option<crate::board::Piece>,
+    moving_piece: Piece,
+    /// Killer or counter move: ordered by refutation, not history.
+    refutation: bool,
 }
 
 /// Result of searching one move before generating the full move list.
@@ -188,6 +199,11 @@ struct StagedMoveResult {
     mv: Move,
     score: i32,
     raised_alpha: bool,
+}
+
+/// Continuation-history bonus (and malus) magnitude for a depth.
+fn cont_bonus(depth: u32) -> i32 {
+    (8 * depth * depth).min(2000) as i32
 }
 
 impl SimpleSearchContext<'_> {
@@ -206,12 +222,10 @@ impl SimpleSearchContext<'_> {
         }
 
         // Passed pawn extension: pawn on 7th/2nd rank is dangerous
-        if extension == 0 && !ctx.m.is_promotion() {
-            if let Some(crate::board::Piece::Pawn) = ctx.moving_piece {
-                let to_rank = ctx.m.to().rank();
-                if to_rank == PAWN_EXTENSION_RANK_WHITE || to_rank == PAWN_EXTENSION_RANK_BLACK {
-                    extension += 1;
-                }
+        if extension == 0 && ctx.moving_piece == Piece::Pawn && !ctx.m.is_promotion() {
+            let rank = ctx.m.to().rank();
+            if rank == PAWN_EXTENSION_RANK_WHITE || rank == PAWN_EXTENSION_RANK_BLACK {
+                extension += 1;
             }
         }
 
@@ -234,7 +248,18 @@ impl SimpleSearchContext<'_> {
             MAX_EXTENSION_PLIES
         };
         let extension_room = (self.initial_depth + extension_budget).saturating_sub(nominal_leaf);
-        base_depth + extension.min(extension_room)
+        let child = base_depth + extension.min(extension_room);
+        if move_ctx.m == node.tt_move {
+            child.saturating_sub(node.tt_reduction)
+        } else {
+            child
+        }
+    }
+
+    /// At 99 reversible plies, quiescence already searches quiet moves that
+    /// can reach the fifty-move claim.
+    fn fifty_move_claim_in_horizon(&self, depth: u32) -> bool {
+        self.board.halfmove_clock().saturating_add(depth) >= FIFTY_MOVE_RULE_HALFMOVES - 1
     }
 
     /// Check if a quiet move should be pruned (futility pruning or LMP)
@@ -335,11 +360,27 @@ impl SimpleSearchContext<'_> {
         self.order_moves(moves, ordering_move, ply, prev_move, &mut scored_moves);
 
         let move_count = scored_moves.len();
+        let refutations = {
+            let killers = &self.state.tables.killer_moves;
+            let counter = if prev_move == EMPTY_MOVE {
+                EMPTY_MOVE
+            } else {
+                self.state
+                    .tables
+                    .counter_moves
+                    .get(prev_move.from().index(), prev_move.to().index())
+            };
+            [
+                killers.primary(ply),
+                killers.secondary(ply),
+                killers.tertiary(ply),
+                counter,
+            ]
+        };
         let forced = move_count == 1
             && !(ply == 0 && self.root_moves_restricted && self.board.has_multiple_legal_moves());
         let tt_tactical = node.tt_move.is_tactical();
-        let draw_in_range =
-            self.board.halfmove_clock().saturating_add(depth) >= FIFTY_MOVE_RULE_HALFMOVES;
+        let draw_in_range = self.fifty_move_claim_in_horizon(depth);
 
         let (mut best_score, mut best_move, mut raised_alpha) = if let Some(result) = staged {
             if result.raised_alpha {
@@ -378,10 +419,13 @@ impl SimpleSearchContext<'_> {
 
             // Track if this is a quiet move
             let is_quiet = !m.is_tactical();
-            let moving_piece = self.board.piece_at(m.from()).map(|(_, p)| p);
+            let (_, moving_piece) = self
+                .board
+                .piece_at(m.from())
+                .expect("legal move has a mover");
             // A quiet non-pawn move can keep the fifty-move draw reachable.
             let preserves_draw_clock =
-                draw_in_range && is_quiet && moving_piece != Some(Piece::Pawn);
+                draw_in_range && is_quiet && moving_piece != Piece::Pawn;
 
             // Screen cheap candidates before making them. Verify the
             // exchange on the resulting board, where pins and defenders
@@ -408,7 +452,7 @@ impl SimpleSearchContext<'_> {
 
             if suspect_quiet
                 && !gives_check
-                && moving_piece.is_some_and(|piece| self.board.can_win_exchange_on(m.to(), piece))
+                && self.board.can_win_exchange_on(m.to(), moving_piece)
             {
                 self.board.unmake_move(m, info);
                 continue;
@@ -416,7 +460,7 @@ impl SimpleSearchContext<'_> {
 
             if ply < MAX_PLY {
                 self.previous_move[ply] = m;
-                self.previous_piece[ply] = moving_piece;
+                self.previous_piece[ply] = Some(moving_piece);
             }
 
             moves_tried += 1;
@@ -428,11 +472,13 @@ impl SimpleSearchContext<'_> {
                 is_quiet,
                 gives_check,
                 moving_piece,
+                refutation: is_quiet && refutations.contains(&m),
             };
 
-            // Futility pruning and LMP
+            // Keep a quiet move that ends the game or forces a single reply.
             if !preserves_draw_clock
                 && self.should_prune_quiet(&move_ctx, node, depth, moves_tried, alpha)
+                && self.board.has_multiple_legal_moves()
             {
                 self.board.unmake_move(m, info);
                 continue;
@@ -446,9 +492,7 @@ impl SimpleSearchContext<'_> {
                 quiets_count += 1;
             }
 
-            if let Some(piece) = moving_piece {
-                self.update_accumulator_for_move(ply, m, piece, info.captured_piece_info);
-            }
+            self.update_accumulator_for_move(ply, m, moving_piece, info.captured_piece_info);
 
             // LMR reduction
             let reduction = if preserves_draw_clock || alpha.abs() >= SCORE_NEAR_MATE {
@@ -456,14 +500,7 @@ impl SimpleSearchContext<'_> {
                 // ever raising a mate-valued alpha enough to be re-searched.
                 0
             } else {
-                self.compute_lmr_reduction(
-                    i - 1,
-                    move_count,
-                    depth,
-                    node,
-                    &move_ctx,
-                    tt_tactical || gives_check || m.is_capture(),
-                )
+                self.compute_lmr_reduction(i - 1, depth, node, &move_ctx, tt_tactical)
             };
 
             let new_depth = self.child_search_depth(depth, node, &move_ctx, forced);
@@ -472,28 +509,56 @@ impl SimpleSearchContext<'_> {
 
             if i > 1 {
                 // PVS: null window search for non-first moves (i is 1-indexed after pick_best)
-                score = -self.alphabeta(
+                self.set_child_cut(ply, reduction > 0 || !node.cut_node);
+                score = -self.alphabeta_checked(
                     new_depth.saturating_sub(reduction),
                     -alpha - 1,
                     -alpha,
                     true,
                     ply + 1,
                     EMPTY_MOVE,
+                    Some(gives_check),
                 );
 
                 // Re-search at full depth if reduced search found something
                 if reduction > 0 && score > alpha {
-                    score =
-                        -self.alphabeta(new_depth, -alpha - 1, -alpha, true, ply + 1, EMPTY_MOVE);
+                    self.set_child_cut(ply, !node.cut_node);
+                    score = -self.alphabeta_checked(
+                        new_depth,
+                        -alpha - 1,
+                        -alpha,
+                        true,
+                        ply + 1,
+                        EMPTY_MOVE,
+                        Some(gives_check),
+                    );
                 }
 
                 // Re-search with full window if PVS found improvement
                 if score > alpha && score < beta {
-                    score = -self.alphabeta(new_depth, -beta, -alpha, true, ply + 1, EMPTY_MOVE);
+                    self.set_child_cut(ply, false);
+                    score = -self.alphabeta_checked(
+                        new_depth,
+                        -beta,
+                        -alpha,
+                        true,
+                        ply + 1,
+                        EMPTY_MOVE,
+                        Some(gives_check),
+                    );
                 }
             } else {
                 // First move: full window search
-                score = -self.alphabeta(new_depth, -beta, -alpha, true, ply + 1, EMPTY_MOVE);
+                self.set_child_cut(ply, !node.is_pv && !node.cut_node);
+                score = -self.alphabeta_checked(
+                    new_depth,
+                    -beta,
+                    -alpha,
+                    true,
+                    ply + 1,
+                    EMPTY_MOVE,
+                    Some(gives_check),
+                );
             }
 
             // A quiet pawn advance gives up the draw claim. Check for a
@@ -502,14 +567,24 @@ impl SimpleSearchContext<'_> {
                 && self.root_can_draw
                 && new_depth == 0
                 && is_quiet
-                && moving_piece == Some(Piece::Pawn)
+                && moving_piece == Piece::Pawn
                 && score > alpha.max(0)
                 && !self.should_stop()
             {
-                if super::endgame::refuted_by_quiet_check(self.board) {
+                if super::endgame::refuted_by_quiet_check(self.board, self.state.use_full_endgames)
+                {
                     score = -1;
                 } else if score < DRAW_CLAIM_PAWN_MARGIN {
-                    score = -self.alphabeta(1, -beta, -alpha, true, ply + 1, EMPTY_MOVE);
+                    self.set_child_cut(ply, false);
+                    score = -self.alphabeta_checked(
+                        1,
+                        -beta,
+                        -alpha,
+                        true,
+                        ply + 1,
+                        EMPTY_MOVE,
+                        Some(gives_check),
+                    );
                 }
             }
 
@@ -544,12 +619,38 @@ impl SimpleSearchContext<'_> {
                         // move. Its result must not replace the unrestricted
                         // TT entry or train ordinary move-ordering history.
                         if node.excluded_move == EMPTY_MOVE {
+                            let side = self.board.side_to_move();
                             for quiet_mv in quiets_tried.iter().take(quiets_count) {
                                 if *quiet_mv != m && *quiet_mv != EMPTY_MOVE {
-                                    self.state.tables.history.penalize(quiet_mv, depth);
+                                    self.state.tables.history.penalize(quiet_mv, side, depth);
+                                    if m.is_quiet() {
+                                        self.update_continuations(
+                                            *quiet_mv,
+                                            ply,
+                                            -cont_bonus(depth),
+                                        );
+                                    }
                                 }
                             }
                             self.handle_beta_cutoff(m, ply, depth, score);
+                            // A quiet cutoff above the static eval shows
+                            // the eval underestimates this pawn structure.
+                            if !in_check
+                                && ply < MAX_PLY
+                                && !m.is_tactical()
+                                && score > self.static_eval[ply]
+                                && score.abs() < SCORE_NEAR_MATE
+                                && !(ply == 0 && self.root_moves_restricted)
+                            {
+                                let pawn_hash = self.board.pawn_hash();
+                                self.state.tables.correction_history.update(
+                                    pawn_hash,
+                                    self.board.side_to_move(),
+                                    node.raw_eval,
+                                    score,
+                                    depth,
+                                );
+                            }
                         }
                         return score;
                     }
@@ -588,6 +689,25 @@ impl SimpleSearchContext<'_> {
                 BoundType::UpperBound
             };
             self.store_tt(depth, best_score, bound, best_move, ply);
+        }
+
+        // Every move failing below the static eval shows it overestimates.
+        if !raised_alpha
+            && ply < MAX_PLY
+            && !in_check
+            && node.excluded_move == EMPTY_MOVE
+            && !(ply == 0 && self.root_moves_restricted)
+            && best_score < self.static_eval[ply]
+            && best_score.abs() < SCORE_NEAR_MATE
+        {
+            let pawn_hash = self.board.pawn_hash();
+            self.state.tables.correction_history.update(
+                pawn_hash,
+                self.board.side_to_move(),
+                node.raw_eval,
+                best_score,
+                depth,
+            );
         }
 
         // Update correction history for exact bounds (when we have reliable score vs static eval)
@@ -798,7 +918,7 @@ impl SimpleSearchContext<'_> {
         if !matches!(self.board.all_occupied.popcount(), 3 | 4) {
             return None;
         }
-        let score = super::endgame::score(self.board, ply, false)?;
+        let score = super::endgame::score(self.board, ply, false, self.state.use_full_endgames)?;
         if score < 0 && self.line.repetition_floor == 0 && self.board.halfmove_clock() >= 3 {
             // The root is already included in the played game's history.
             let history = &self.line.hashes[1..ply.clamp(1, MAX_PLY)];
@@ -854,6 +974,26 @@ impl SimpleSearchContext<'_> {
             prev_move.to().index()
         };
 
+        let continuation = prev_piece.and_then(|piece| {
+            self.state.tables.continuation_history.active_row(piece, prev_to)
+        });
+        let replies = prev_piece.and_then(|piece| {
+            self.state.tables.countermove_history.active_row(piece, prev_to)
+        });
+
+        // Follow-up history: our move two plies ago.
+        let follow = if (2..MAX_PLY).contains(&ply) {
+            self.previous_piece[ply - 2].and_then(|piece| {
+                self.state
+                    .tables
+                    .follow_history
+                    .active_row(piece, self.previous_move[ply - 2].to().index())
+            })
+        } else {
+            None
+        };
+        let side = self.board.side_to_move();
+
         let killers = &self.state.tables.killer_moves;
         let primary = killers.primary(ply);
         let secondary = killers.secondary(ply);
@@ -872,32 +1012,19 @@ impl SimpleSearchContext<'_> {
             } else if m.is_tactical() {
                 self.state.tables.mvv_lva_score(self.board, m)
             } else {
-                // Combine history, continuation history, and countermove history for quiet moves
-                let hist = self.state.tables.history_score(m);
-                let cont_hist = if let Some(piece) = prev_piece {
-                    self.state
-                        .tables
-                        .continuation_history
-                        .score(piece, prev_to, *m)
-                } else {
-                    0
-                };
-                // Countermove history: use opponent's previous move and our moving piece
-                let cm_hist = if let Some(opp_piece) = prev_piece {
-                    if let Some((_, our_piece)) = self.board.piece_at(m.from()) {
-                        // Weight countermove history at 0.5x of continuation history
-                        self.state
-                            .tables
-                            .countermove_history
-                            .score(opp_piece, prev_to, our_piece, *m)
-                            / 2
-                    } else {
-                        0
+                let mut score = self.state.tables.history_score(m, side);
+                if let Some(row) = continuation {
+                    score += i32::from(row[m.history_index()]);
+                }
+                if let Some(row) = follow {
+                    score += i32::from(row[m.history_index()]);
+                }
+                if let Some(row) = replies {
+                    if let Some((_, piece)) = self.board.piece_at(m.from()) {
+                        score += super::tables::CountermoveHistory::score_from_row(row, piece, *m) / 2;
                     }
-                } else {
-                    0
-                };
-                hist + cont_hist + cm_hist
+                }
+                score
             };
             scored.push(*m, score);
         }
@@ -919,24 +1046,8 @@ impl SimpleSearchContext<'_> {
                 }
             }
 
-            // Update continuation history and countermove history
-            if ply > 0 {
-                if let Some(prev_piece) = self.previous_piece[ply - 1] {
-                    let prev_to = self.previous_move[ply - 1].to().index();
-                    self.state
-                        .tables
-                        .continuation_history
-                        .update(prev_piece, prev_to, m, depth);
-
-                    // Also update countermove history (opponent's piece-to -> our piece-to)
-                    if let Some((_, our_piece)) = self.board.piece_at(m.from()) {
-                        self.state
-                            .tables
-                            .countermove_history
-                            .update(prev_piece, prev_to, our_piece, m, depth);
-                    }
-                }
-            }
+            // Continuation, countermove and follow-up history.
+            self.update_continuations(m, ply, cont_bonus(depth));
         } else if m.is_capture() {
             // Update capture history for captures.
             // After unmake_move: m.from() has the attacker, m.to() has the captured piece
@@ -956,9 +1067,44 @@ impl SimpleSearchContext<'_> {
         }
 
         // Update history with gravity
-        self.state.tables.update_history(&m, depth);
+        let side = self.board.side_to_move();
+        self.state.tables.update_history(&m, side, depth);
 
         self.store_tt(depth, score, BoundType::LowerBound, m, ply);
+    }
+
+    #[inline]
+    fn set_child_cut(&mut self, ply: usize, cut: bool) {
+        if ply < MAX_PLY {
+            self.cut_node[ply + 1] = cut;
+        }
+    }
+
+    /// Signed gravity update of the continuation, countermove and
+    /// follow-up histories for a quiet move (a malus when negative).
+    fn update_continuations(&mut self, m: Move, ply: usize, bonus: i32) {
+        if ply == 0 || ply >= MAX_PLY {
+            return;
+        }
+        let Some((_, our_piece)) = self.board.piece_at(m.from()) else {
+            return;
+        };
+        if let Some(prev_piece) = self.previous_piece[ply - 1] {
+            let prev_to = self.previous_move[ply - 1].to().index();
+            let tables = &mut self.state.tables;
+            tables
+                .continuation_history
+                .update(prev_piece, prev_to, m, bonus);
+            tables
+                .countermove_history
+                .update(prev_piece, prev_to, our_piece, m, bonus);
+        }
+        if ply >= 2 {
+            if let Some(piece) = self.previous_piece[ply - 2] {
+                let to = self.previous_move[ply - 2].to().index();
+                self.state.tables.follow_history.update(piece, to, m, bonus);
+            }
+        }
     }
 
     /// Compute LMR reduction for a move.
@@ -967,46 +1113,69 @@ impl SimpleSearchContext<'_> {
     fn compute_lmr_reduction(
         &self,
         move_idx: usize,
-        move_count: usize,
         depth: u32,
         node: &NodeContext,
         move_ctx: &MoveContext,
         tt_tactical: bool,
     ) -> u32 {
-        let lmr_ok = move_idx > self.state.params.lmr_min_move + move_count / 4
-            && move_ctx.move_score < LMR_SCORE_THRESHOLD
-            && depth >= self.state.params.lmr_min_depth
+        let params = &self.state.params;
+        // Killers and the counter move are ordered as likely refutations, so
+        // they keep full depth. Other quiet moves, PV nodes included, are
+        // reduced from the move after `lmr_min_move` (one later in a PV).
+        let lmr_ok = move_idx > params.lmr_min_move + usize::from(node.is_pv)
+            && !move_ctx.refutation
+            && depth >= params.lmr_min_depth
             && !node.in_check
             && !move_ctx.gives_check
-            && move_ctx.is_quiet
-            && !node.is_pv
-            && !tt_tactical;
+            && move_ctx.is_quiet;
 
         if lmr_ok {
             let table = Self::lmr_table();
             let depth_idx = depth.min((LMR_TABLE_MAX_DEPTH - 1) as u32) as usize;
             let move_idx_clamped = move_idx.min(LMR_TABLE_MAX_IDX - 1);
-            let mut reduction = table[depth_idx][move_idx_clamped];
+            let mut reduction = table[depth_idx][move_idx_clamped] as i32;
 
             // Reduce less when position is improving (our eval is getting better)
             if node.improving {
-                reduction = reduction.saturating_sub(1);
+                reduction -= 1;
+            }
+            // Quiet history (butterfly, continuation and countermove) moves
+            // the reduction by up to two plies either way.
+            reduction -= (move_ctx.move_score / LMR_HISTORY_DIVISOR).clamp(-2, 2);
+            // A capture hash move makes the quiet alternatives less likely.
+            if tt_tactical {
+                reduction += 1;
+            }
+            if node.is_pv {
+                reduction -= 1;
+            }
+            // A node expected to fail high rarely needs its late quiets.
+            if node.cut_node {
+                reduction += 1;
             }
 
-            // Reduce less for moves with good history scores
-            if move_ctx.move_score > 1000 {
-                reduction = reduction.saturating_sub(1);
-            }
-
-            reduction.min(depth.saturating_sub(1))
+            reduction.clamp(0, depth.saturating_sub(1) as i32) as u32
         } else {
             0
         }
     }
 
     /// Alpha-beta search with all pruning and extension techniques
-    #[allow(clippy::too_many_lines)]
+    #[inline]
     pub fn alphabeta(
+        &mut self,
+        depth: u32,
+        alpha: i32,
+        beta: i32,
+        allow_null: bool,
+        ply: usize,
+        excluded_move: Move,
+    ) -> i32 {
+        self.alphabeta_checked(depth, alpha, beta, allow_null, ply, excluded_move, None)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn alphabeta_checked(
         &mut self,
         depth: u32,
         mut alpha: i32,
@@ -1014,15 +1183,17 @@ impl SimpleSearchContext<'_> {
         allow_null: bool,
         ply: usize,
         excluded_move: Move,
+        known_check: Option<bool>,
     ) -> i32 {
         // Singular extension constants
         const SINGULAR_MIN_DEPTH: u32 = 6;
         const SINGULAR_MARGIN: i32 = 3; // margin per depth
+        const SINGULAR_DOUBLE_MARGIN: i32 = 20;
 
         // Quiescence counts its own root and handles draws and terminal
         // positions, so entering it does not count as a full-width node.
         if depth == 0 {
-            return self.quiesce(alpha, beta, ply, 0);
+            return self.quiesce_checked(alpha, beta, ply, 0, known_check);
         }
         if !self.try_visit_node(ply) {
             return 0;
@@ -1054,8 +1225,6 @@ impl SimpleSearchContext<'_> {
         if ply >= MAX_PLY {
             return self.score_at_search_limit(ply);
         }
-
-        let in_check = self.board.is_in_check(self.board.side_to_move());
 
         // Mate distance pruning
         if !is_root {
@@ -1090,6 +1259,11 @@ impl SimpleSearchContext<'_> {
             }
         }
 
+        debug_assert!(known_check
+            .is_none_or(|check| check == self.board.is_in_check(self.board.side_to_move())));
+        let in_check =
+            known_check.unwrap_or_else(|| self.board.is_in_check(self.board.side_to_move()));
+
         // Static evaluation for pruning decisions (needed before node-level pruning)
         let raw_eval = if in_check {
             -SCORE_INFINITE // Don't use static eval when in check
@@ -1120,6 +1294,8 @@ impl SimpleSearchContext<'_> {
             excluded_move,
             tt_move,
             singular_extension: 0,
+            tt_reduction: 0,
+            cut_node: !is_pv && self.cut_node[ply],
         };
 
         // ========================================================================
@@ -1164,8 +1340,18 @@ impl SimpleSearchContext<'_> {
             );
 
             if singular_score < singular_beta {
-                // TT move is singular - extend it
-                node.singular_extension = 1;
+                // TT move is singular - extend it, twice outside the PV when
+                // every alternative falls well short.
+                node.singular_extension =
+                    if !is_pv && singular_score < singular_beta - SINGULAR_DOUBLE_MARGIN {
+                        2
+                    } else {
+                        1
+                    };
+            } else if tt.score >= beta {
+                // Other moves also reach the singular bound and the TT move
+                // is expected to fail high: search it one ply shallower.
+                node.tt_reduction = 1;
             }
         }
 
@@ -1191,6 +1377,20 @@ impl SimpleSearchContext<'_> {
 
         if let Some(ref result) = staged_result {
             if result.score >= beta {
+                // Same correction signal as a quiet cutoff in the move loop.
+                if !result.mv.is_tactical()
+                    && result.score > eval
+                    && result.score.abs() < SCORE_NEAR_MATE
+                {
+                    let pawn_hash = self.board.pawn_hash();
+                    self.state.tables.correction_history.update(
+                        pawn_hash,
+                        self.board.side_to_move(),
+                        raw_eval,
+                        result.score,
+                        depth,
+                    );
+                }
                 return result.score;
             }
         }
@@ -1220,10 +1420,15 @@ impl SimpleSearchContext<'_> {
         }
 
         // Internal Iterative Reduction (IIR)
-        // If we have no TT move at high depth, reduce depth to find a move faster
-        let search_depth = if tt_move == EMPTY_MOVE
+        // Narrow interior searches without a TT move. A restricted root
+        // cannot write a root TT move, so reducing there would systematically
+        // search it a ply shallower than the requested iteration. Keep the
+        // full horizon when quiescence can reach a fifty-move claim.
+        let search_depth = if !is_root
+            && tt_move == EMPTY_MOVE
             && depth >= self.state.params.iir_min_depth
             && !excluded_move_active
+            && !self.fifty_move_claim_in_horizon(depth)
             && alpha.abs() < SCORE_NEAR_MATE
             && beta.abs() < SCORE_NEAR_MATE
         {
@@ -1262,11 +1467,8 @@ impl SimpleSearchContext<'_> {
         let forced = !self.board.has_legal_move_except(mv);
         let ply = node.ply;
 
-        // Get the piece that's moving for continuation history
-        let moving_piece = self.board.piece_at(mv.from()).map(|(_, p)| p);
-
-        // Make the move
         let info = self.board.make_search_move(mv);
+        let moving_piece = info.moving_piece;
 
         // Prefetch TT entry for the new position
         self.state.tables.tt.prefetch(self.board.hash);
@@ -1276,7 +1478,7 @@ impl SimpleSearchContext<'_> {
 
         if ply < MAX_PLY {
             self.previous_move[ply] = mv;
-            self.previous_piece[ply] = moving_piece;
+            self.previous_piece[ply] = Some(moving_piece);
         }
 
         // Compute extensions for the staged move
@@ -1287,14 +1489,22 @@ impl SimpleSearchContext<'_> {
             is_quiet,
             gives_check,
             moving_piece,
+            refutation: true,
         };
         let new_depth = self.child_search_depth(depth, node, &move_ctx, forced);
 
-        if let Some(piece) = moving_piece {
-            self.update_accumulator_for_move(ply, mv, piece, info.captured_piece_info);
-        }
+        self.update_accumulator_for_move(ply, mv, moving_piece, info.captured_piece_info);
         // Full window search for the staged move (it's the first move)
-        let score = -self.alphabeta(new_depth, -beta, -alpha, true, ply + 1, EMPTY_MOVE);
+        self.set_child_cut(ply, !node.is_pv && !node.cut_node);
+        let score = -self.alphabeta_checked(
+            new_depth,
+            -beta,
+            -alpha,
+            true,
+            ply + 1,
+            EMPTY_MOVE,
+            Some(gives_check),
+        );
 
         self.board.unmake_move(mv, info);
 
@@ -1327,7 +1537,11 @@ mod evaluation_tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
+    use crate::board::draw::FIFTY_MOVE_RULE_HALFMOVES;
     use crate::board::nnue::NnueAccumulator;
+    use crate::board::search::constants::{
+        DEFAULT_MAX_DEPTH, MAX_QSEARCH_DEPTH, QSEARCH_CHECK_EXTENSION,
+    };
     use crate::board::{Board, SearchState, EMPTY_MOVE, MAX_PLY};
 
     use super::{NodeContext, MATE_SCORE, SCORE_INFINITE};
@@ -1459,13 +1673,16 @@ mod evaluation_tests {
             excluded_move: EMPTY_MOVE,
             tt_move: mv,
             singular_extension: 1,
+            tt_reduction: 0,
+            cut_node: false,
         };
         let checking_move = super::MoveContext {
             m: mv,
             move_score: 0,
             is_quiet: true,
             gives_check: true,
-            moving_piece: Some(crate::board::Piece::Pawn),
+            moving_piece: crate::board::Piece::Pawn,
+            refutation: false,
         };
 
         // A check, singular move and forced reply would request three
@@ -1603,17 +1820,25 @@ mod evaluation_tests {
     #[test]
     fn transpositions_do_not_reuse_scores_across_fifty_move_clocks() {
         let stop = AtomicBool::new(false);
-        for clocks in [[0, 99], [99, 0]] {
+        for (clock, cached_clock, cached_score) in [(0, 99, 0), (99, 0, 1200)] {
             let mut state = SearchState::new(1);
-            for clock in clocks {
-                let mut board = Board::from_fen(&format!("7k/8/8/8/8/8/4Q3/K7 w - - {clock} 1"));
-                let mut ctx = super::test_context(&mut board, &mut state, &stop);
-                let score = ctx.alphabeta(2, -SCORE_INFINITE, SCORE_INFINITE, false, 1, EMPTY_MOVE);
-                if clock == 99 {
-                    assert_eq!(score, 0, "reused winning score at fifty-move boundary");
-                } else {
-                    assert!(score > 500, "reused a fifty-move draw score: {score}");
-                }
+            let mut board = Board::from_fen(&format!("7k/8/8/8/8/8/N7/KB1B4 w - - {clock} 1"));
+            let mv = board.parse_move("b1c2").unwrap();
+            state.tables.tt.store_with_halfmove_clock(
+                board.hash(),
+                2,
+                cached_score,
+                BoundType::Exact,
+                Some(mv),
+                0,
+                cached_clock,
+            );
+            let mut ctx = super::test_context(&mut board, &mut state, &stop);
+            let score = ctx.alphabeta(2, -SCORE_INFINITE, SCORE_INFINITE, false, 1, EMPTY_MOVE);
+            if clock == 99 {
+                assert_eq!(score, 0, "reused winning score at fifty-move boundary");
+            } else {
+                assert!(score > 500, "reused a fifty-move draw score: {score}");
             }
         }
     }
@@ -1622,9 +1847,15 @@ mod evaluation_tests {
     fn transposition_clock_mismatch_allows_cutoffs_only_before_the_rule_can_apply() {
         let stop = AtomicBool::new(false);
         let mut state = SearchState::new(1);
+        let latest_safe_clock = FIFTY_MOVE_RULE_HALFMOVES
+            - DEFAULT_MAX_DEPTH
+            - super::PV_EXTENSION_PLIES
+            - (MAX_QSEARCH_DEPTH + QSEARCH_CHECK_EXTENSION) as u32
+            - 2;
         for (clock, expected) in [
-            (super::transposition::TT_EARLY_CLOCK_LIMIT - 1, Some(75)),
-            (super::transposition::TT_EARLY_CLOCK_LIMIT, None),
+            (latest_safe_clock, Some(75)),
+            // Quiescence can still search the draw-claim move at its depth cap.
+            (latest_safe_clock + 1, None),
         ] {
             let mut board = Board::from_fen(&format!("7k/8/8/8/8/8/4Q3/K7 w - - {clock} 1"));
             let mv = board.parse_move("e2e4").unwrap();
@@ -1640,16 +1871,18 @@ mod evaluation_tests {
     }
 
     #[test]
-    fn static_pruning_does_not_skip_an_imminent_fifty_move_draw() {
+    fn static_pruning_respects_a_fifty_move_draw_in_quiescence() {
         let stop = AtomicBool::new(false);
-        for (clock, depth) in [(99, 1), (98, 2)] {
-            let mut board = Board::from_fen(&format!("7k/8/8/8/8/8/4Q3/K7 w - - {clock} 1"));
-            let mut state = SearchState::new(1);
-            let mut ctx = super::test_context(&mut board, &mut state, &stop);
-            let score = ctx.alphabeta(depth, 0, 1, false, 1, EMPTY_MOVE);
-
-            assert_eq!(score, 0, "static pruning ignored draw at clock {clock}");
-        }
+        // Four quiet plies reach the claim position at the start of quiescence.
+        let mut board = Board::from_fen("7k/8/8/8/8/8/N7/KB1B4 w - - 95 1");
+        let mut state = SearchState::new(1);
+        state.params_mut().iir_min_depth = 4;
+        let mut ctx = super::test_context(&mut board, &mut state, &stop);
+        assert!(ctx
+            .try_reverse_futility_pruning(4, 1, ctx.evaluate_static(2), false, 2)
+            .is_some());
+        let score = ctx.alphabeta(4, 0, 1, false, 2, EMPTY_MOVE);
+        assert_eq!(score, 0);
     }
 
     #[test]
@@ -1806,6 +2039,27 @@ mod evaluation_tests {
     }
 
     #[test]
+    fn restricted_root_keeps_requested_depth_without_a_tt_move() {
+        let mut board = Board::new();
+        let only = board.parse_move("e2e4").unwrap();
+        let undo = board.make_move(only);
+        let child_hash = board.hash();
+        board.unmake_move(only, undo);
+
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let mut ctx = super::test_context(&mut board, &mut state, &stop);
+        let depth = ctx.state.params.iir_min_depth;
+        ctx.initial_depth = depth;
+        ctx.root_moves = vec![only];
+        ctx.root_moves_restricted = true;
+        ctx.alphabeta(depth, -1_000, 1_000, true, 0, EMPTY_MOVE);
+
+        let child = ctx.state.tables.tt.probe(child_hash).unwrap();
+        assert_eq!(child.depth(), depth - 1);
+    }
+
+    #[test]
     fn excluding_the_only_legal_move_fails_low_without_claiming_a_draw() {
         let mut board = Board::from_fen("7k/5K2/8/6Q1/8/8/8/8 b - - 0 1");
         let moves = board.generate_moves();
@@ -1895,6 +2149,8 @@ mod evaluation_tests {
             excluded_move: EMPTY_MOVE,
             tt_move: EMPTY_MOVE,
             singular_extension: 0,
+            tt_reduction: 0,
+            cut_node: false,
         };
 
         assert_eq!(

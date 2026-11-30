@@ -142,6 +142,39 @@ impl Board {
         attacks
     }
 
+    /// Material balance from `us`'s point of view (P=1, N=B=3, R=5, Q=9).
+    #[must_use]
+    pub fn material_lead(&self, us: Color) -> i32 {
+        let count = |c: Color| {
+            self.pieces_of(c, Piece::Pawn).0.count_ones() as i32
+                + 3 * (self.pieces_of(c, Piece::Knight).0.count_ones() as i32
+                    + self.pieces_of(c, Piece::Bishop).0.count_ones() as i32)
+                + 5 * self.pieces_of(c, Piece::Rook).0.count_ones() as i32
+                + 9 * self.pieces_of(c, Piece::Queen).0.count_ones() as i32
+        };
+        count(us) - count(us.opponent())
+    }
+
+    /// Number of squares around `us`'s king attacked by the enemy, or 0
+    /// when the enemy has no queen.
+    #[must_use]
+    pub fn king_zone_pressure(&self, us: Color) -> u32 {
+        let them = us.opponent();
+        if self.pieces_of(them, Piece::Queen).0 == 0 {
+            return 0;
+        }
+        let Some(king) = self.pieces_of(us, Piece::King).iter().next() else {
+            return 0;
+        };
+        let zone = KING_ATTACKS[king.index()] | (1u64 << king.index());
+        let attacks = self.pawn_attacks(them).0
+            | self.knight_attacks_for(them)
+            | self.slider_attacks_for(them, Piece::Bishop, true)
+            | self.slider_attacks_for(them, Piece::Rook, false)
+            | self.queen_attacks_for(them);
+        (attacks & zone).count_ones()
+    }
+
     /// Compute attack context for all evaluation terms.
     ///
     /// This computes attacks once and caches them for use by all evaluation functions.

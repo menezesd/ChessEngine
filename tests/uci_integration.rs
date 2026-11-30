@@ -298,6 +298,34 @@ fn uci_unsearched_fallback_prefers_a_winning_capture() {
 }
 
 #[test]
+fn uci_unsearched_fallback_prefers_a_safe_quiet_promotion() {
+    let mut uci = UciHarness::spawn();
+    uci.write("setoption name Hash value 4\n");
+    #[cfg(feature = "full_endgames")]
+    uci.write("setoption name UseFullEndgames value false\n");
+    for (fen, limits, best) in [
+        ("7k/P6p/8/8/8/8/1R6/6K1 w - - 0 1", "nodes 1", "a7a8q"),
+        (
+            "1r5k/P6p/8/8/8/8/6R1/6K1 w - - 0 1",
+            "searchmoves a7a8q g2g3 nodes 1",
+            "g2g3",
+        ),
+        (
+            "8/k1P5/2K5/1B6/8/8/8/8 w - - 0 1",
+            "searchmoves c7c8q c7c8r c7c8b c7c8n nodes 1",
+            "c7c8n",
+        ),
+        ("8/7P/8/8/8/6k1/8/r3R2K w - - 0 1", "nodes 1", "e1a1"),
+    ] {
+        uci.write(&format!("ucinewgame\nposition fen {fen}\ngo {limits}\n"));
+        let (output, bestmove) = uci.read_until_bestmove();
+        assert_eq!(bestmove_uci(&bestmove), best);
+        assert!(!output.lines().any(|line| line.starts_with("info depth ")));
+    }
+    uci.send_quit_and_wait();
+}
+
+#[test]
 fn uci_unsearched_fallback_prefers_mate_then_a_safe_quiet_move() {
     let mut uci = UciHarness::spawn();
     let mating_position = "position fen 6k1/p4ppp/5b2/3q4/Q7/P4NP1/5PKP/8 w - - 0 1";
@@ -430,6 +458,32 @@ fn uci_uses_the_embedded_blend_for_static_evaluation_by_default() {
         .expect("missing eval output")
         .trim_end()
         .ends_with(&format!(" static {expected}")));
+}
+
+#[test]
+fn uci_eval_reports_the_bounded_main_evaluation() {
+    let fen = "kQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQQ/QQQQQQQK w - - 0 1";
+    let raw = Board::from_fen(fen).evaluate_simple();
+    let mut uci = UciHarness::spawn();
+    uci.write(&format!(
+        "setoption name UseNNUE value false\n\
+         setoption name UseFullHCE value false\n\
+         setoption name UseFullHCEStaticEval value false\n\
+         position fen {fen}\neval\n"
+    ));
+    let (_, line) = uci.read_until(|line| line.starts_with("info string eval "));
+    uci.send_quit_and_wait();
+    let line = line.expect("missing eval output");
+    let fields: Vec<_> = line.split_whitespace().collect();
+    let value = |name| {
+        fields[fields.iter().position(|&field| field == name).unwrap() + 1]
+            .parse::<i32>()
+            .unwrap()
+    };
+
+    assert_eq!(value("hce"), raw);
+    assert_eq!(value("blended"), value("static"));
+    assert!(value("blended") < raw);
 }
 
 #[test]

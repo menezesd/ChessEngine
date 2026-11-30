@@ -180,5 +180,25 @@ pub(crate) fn straight_rays(square: usize) -> u64 {
     STRAIGHT_RAYS[square]
 }
 
+/// Strictly interior squares on a rank, file, or diagonal.
+#[inline]
+pub(crate) fn squares_between(from: usize, to: usize) -> u64 {
+    let target = 1u64 << to;
+    let line = if from / 8 == to / 8 {
+        0xff << (from & !7)
+    } else if from % 8 == to % 8 {
+        FILE_A << (from % 8)
+    } else if DIAG_MASKS[from] & target != 0 {
+        DIAG_MASKS[from]
+    } else if ANTI_MASKS[from] & target != 0 {
+        ANTI_MASKS[from]
+    } else {
+        return 0;
+    };
+    let first = 1u64 << from.min(to);
+    let last = 1u64 << from.max(to);
+    line & (last - first) & !first
+}
+
 #[cfg(test)]
 mod tests;

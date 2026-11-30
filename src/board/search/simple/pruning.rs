@@ -1,8 +1,13 @@
 use super::super::constants::{MATE_THRESHOLD, SCORE_NEAR_MATE};
-use super::{NodeContext, SimpleSearchContext, FIFTY_MOVE_RULE_HALFMOVES};
+use super::{NodeContext, SimpleSearchContext};
 use crate::board::{MoveList, EMPTY_MOVE};
 
-const RFP_MIN_DEPTH: u32 = 4;
+const RFP_ROOT_CHILD_MIN_DEPTH: u32 = 4;
+const RFP_MIN_MARGIN: i32 = 20;
+/// Material lead (pawn units) at which an attacked king widens the RFP margin.
+const RFP_ATTACK_MIN_LEAD: i32 = 3;
+/// Extra RFP margin per king-zone square the opponent attacks.
+const RFP_KING_PRESSURE_MARGIN: i32 = 100;
 const PROBCUT_MIN_DEPTH: u32 = 8;
 
 #[inline]
@@ -21,6 +26,7 @@ impl SimpleSearchContext<'_> {
         // after it. Repetition can resume once real moves have been played.
         self.line.repetition_floor = ply + 2;
         let info = self.board.make_null_move();
+        self.set_child_cut(ply, false);
         let score = -self.alphabeta(reduced_depth, -beta, -beta + 1, false, ply + 1, EMPTY_MOVE);
         self.board.unmake_null_move(info);
         self.line.repetition_floor = previous_floor;
@@ -54,15 +60,18 @@ impl SimpleSearchContext<'_> {
                 continue;
             }
 
-            let moving_piece = self.board.piece_at(m.from()).map(|(_, piece)| piece);
-            self.previous_move[node.ply] = *m;
-            self.previous_piece[node.ply] = moving_piece;
             let info = self.board.make_search_move(*m);
-            if let Some(piece) = moving_piece {
-                self.update_accumulator_for_move(node.ply, *m, piece, info.captured_piece_info);
-            }
+            self.previous_move[node.ply] = *m;
+            self.previous_piece[node.ply] = Some(info.moving_piece);
+            self.update_accumulator_for_move(
+                node.ply,
+                *m,
+                info.moving_piece,
+                info.captured_piece_info,
+            );
 
             // Do a reduced search at probcut_beta
+            self.set_child_cut(node.ply, !node.cut_node);
             let score = -self.alphabeta(
                 probcut_depth,
                 -probcut_beta,
@@ -100,16 +109,36 @@ impl SimpleSearchContext<'_> {
         depth: u32,
         beta: i32,
         eval: i32,
+        improving: bool,
+        ply: usize,
     ) -> Option<i32> {
-        // Very shallow static evals are too noisy for a hard cutoff. In
-        // particular, they can hide short forcing mates in a null-window
-        // search and prevent the later root move from receiving its PVS
-        // re-search.
-        if !(RFP_MIN_DEPTH..PROBCUT_MIN_DEPTH).contains(&depth) {
+        // Directly below the root a speculative fail-high can hide a root
+        // move from its PVS re-search, so shallow cutoffs start deeper there.
+        // Shallow cutoffs trade composed quiet mates (a quiet key or
+        // zugzwang against a side far ahead in material) for search depth.
+        let root_child = ply == 1;
+        let min_depth = if root_child {
+            RFP_ROOT_CHILD_MIN_DEPTH.max(self.state.params.rfp_min_depth)
+        } else {
+            self.state.params.rfp_min_depth
+        };
+        if !(min_depth..PROBCUT_MIN_DEPTH).contains(&depth) {
             return None;
         }
 
-        let margin = self.state.params.rfp_margin * depth as i32;
+        let margin_depth = if improving && !root_child {
+            depth - 1
+        } else {
+            depth
+        };
+        let mut margin = (self.state.params.rfp_margin * margin_depth as i32).max(RFP_MIN_MARGIN);
+        // A side well ahead in material whose king is under attack has
+        // often just accepted a sacrifice; material overstates its
+        // position. Widen the margin for each attacked king-zone square.
+        let side = self.board.side_to_move();
+        if eval - margin >= beta && self.board.material_lead(side) >= RFP_ATTACK_MIN_LEAD {
+            margin += RFP_KING_PRESSURE_MARGIN * self.board.king_zone_pressure(side) as i32;
+        }
         if eval - margin >= beta {
             return Some(beta);
         }
@@ -129,15 +158,9 @@ impl SimpleSearchContext<'_> {
         if node.is_pv
             || node.in_check
             || node.excluded_move != EMPTY_MOVE
-            || node.ply == 1
             || beta.abs() >= SCORE_NEAR_MATE
-            || self.board.halfmove_clock().saturating_add(depth) >= FIFTY_MOVE_RULE_HALFMOVES
+            || self.fifty_move_claim_in_horizon(depth)
         {
-            // A null-window search directly below the root decides whether a
-            // later root move gets a full-window PVS re-search.  A speculative
-            // fail-high here can therefore hide the best root move entirely.
-            // Search those nodes normally; the deeper tree still gets the
-            // usual RFP/null-move/ProbCut pruning.
             // Material estimates cannot prove a mate or an escape from it.
             // Once the horizon reaches the fifty-move limit, static and
             // null-move estimates can hide a forced draw. Search real moves
@@ -145,7 +168,8 @@ impl SimpleSearchContext<'_> {
             return None;
         }
 
-        let reverse_futility = self.try_reverse_futility_pruning(depth, beta, eval);
+        let reverse_futility =
+            self.try_reverse_futility_pruning(depth, beta, eval, node.improving, node.ply);
         let null_candidate = allow_null
             && depth >= self.state.params.null_min_depth
             && depth < self.initial_depth
@@ -208,6 +232,8 @@ mod tests {
             excluded_move: EMPTY_MOVE,
             tt_move: EMPTY_MOVE,
             singular_extension: 0,
+            tt_reduction: 0,
+            cut_node: false,
         };
         assert_eq!(ctx.try_probcut(8, 5_000, &node), Some(5_350));
     }

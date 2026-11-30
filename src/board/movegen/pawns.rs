@@ -3,9 +3,14 @@ use super::super::{Bitboard, Board, Color, Move, MoveList, Piece, Square, PROMOT
 
 impl Board {
     /// Add promotion moves for a pawn reaching the back rank
-    fn add_promotions(&self, from: Square, to: Square, moves: &mut MoveList) {
+    fn add_promotions(from: Square, to: Square, capture: bool, moves: &mut MoveList) {
+        let create = if capture {
+            Move::new_promotion_capture
+        } else {
+            Move::new_promotion
+        };
         for promo in PROMOTION_PIECES {
-            moves.push(self.create_promotion_move(from, to, promo));
+            moves.push(create(from, to, promo));
         }
     }
 
@@ -27,7 +32,7 @@ impl Board {
         for to in Bitboard(captures).iter() {
             if enemy & (1 << to.index()) != 0 {
                 if to.rank() == promotion_rank {
-                    self.add_promotions(from, to, moves);
+                    Self::add_promotions(from, to, true, moves);
                 } else {
                     moves.push(Move::capture(from, to));
                 }
@@ -54,7 +59,7 @@ impl Board {
             let single_allowed = targets & (1 << to.index()) != 0;
             if to.rank() == promotion_rank {
                 if single_allowed {
-                    self.add_promotions(from, to, moves);
+                    Self::add_promotions(from, to, false, moves);
                 }
             } else {
                 if single_allowed {
@@ -80,7 +85,7 @@ impl Board {
         let promotion_rank = color.pawn_promotion_rank();
         if let Some(to) = from.forward(color == Color::White) {
             if to.rank() == promotion_rank && self.is_empty(to) {
-                self.add_promotions(from, to, moves);
+                Self::add_promotions(from, to, false, moves);
             }
         }
 

@@ -1,12 +1,16 @@
-use crate::board::Move;
+use crate::board::{Color, Move};
 
-const HISTORY_SIZE: usize = 4096;
+/// Butterfly (from-to) entries per side to move.
+const SIDE_ENTRIES: usize = 4096;
+const HISTORY_SIZE: usize = 2 * SIDE_ENTRIES;
 
 /// Bound for history scores. Keeps quiet-move ordering scores below the
 /// capture and TT-move bands and matches the cap used by the continuation
 /// and countermove history tables.
 const MAX_HISTORY: i32 = 16000;
 
+/// Quiet-move history indexed by side to move and the move's from/to
+/// squares. White and Black moves between the same squares are unrelated.
 pub struct HistoryTable {
     entries: [i32; HISTORY_SIZE],
 }
@@ -25,21 +29,26 @@ impl HistoryTable {
         }
     }
 
-    #[must_use]
-    pub fn score(&self, mv: &Move) -> i32 {
-        self.entries.get(mv.history_index()).copied().unwrap_or(0)
+    fn index(mv: Move, side: Color) -> usize {
+        side.index() * SIDE_ENTRIES + mv.history_index()
     }
 
-    /// Update history score for a move that caused a beta cutoff
-    pub fn update(&mut self, mv: &Move, depth: u32) {
-        if let Some(entry) = self.entries.get_mut(mv.history_index()) {
+    #[must_use]
+    pub fn score(&self, mv: &Move, side: Color) -> i32 {
+        self.entries
+            .get(Self::index(*mv, side))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn update(&mut self, mv: &Move, side: Color, depth: u32) {
+        if let Some(entry) = self.entries.get_mut(Self::index(*mv, side)) {
             apply_gravity(entry, history_bonus(depth));
         }
     }
 
-    /// Penalize a move that failed to cause a cutoff (negative history)
-    pub fn penalize(&mut self, mv: &Move, depth: u32) {
-        if let Some(entry) = self.entries.get_mut(mv.history_index()) {
+    pub fn penalize(&mut self, mv: &Move, side: Color, depth: u32) {
+        if let Some(entry) = self.entries.get_mut(Self::index(*mv, side)) {
             apply_gravity(entry, -history_penalty(depth));
         }
     }
@@ -59,7 +68,7 @@ impl HistoryTable {
 /// within `[-MAX_HISTORY, MAX_HISTORY]`. Without the proportional decay term,
 /// hot moves in a long search grow without bound and outrank the killer,
 /// capture, and TT-move ordering bands, and every quiet move eventually
-/// clears `LMR_SCORE_THRESHOLD`, disabling late move reductions.
+/// saturates the late-move reduction adjustment.
 fn apply_gravity(entry: &mut i32, bonus: i32) {
     let bonus = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
     *entry += bonus - *entry * bonus.abs() / MAX_HISTORY;

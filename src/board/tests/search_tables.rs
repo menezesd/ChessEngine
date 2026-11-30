@@ -4,7 +4,7 @@ use crate::board::search::{
     CaptureHistory, CounterMoveTable, HistoryTable, KillerTable, SearchState,
 };
 use crate::board::state::Board;
-use crate::board::{Move, Piece, Square, EMPTY_MOVE};
+use crate::board::{Color, Move, Piece, Square, EMPTY_MOVE};
 
 fn make_board(fen: &str) -> Board {
     fen.parse().expect("valid fen")
@@ -172,7 +172,7 @@ fn test_capture_history_saturates_at_max() {
 fn test_history_initial_zero() {
     let table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
-    assert_eq!(table.score(&mv), 0);
+    assert_eq!(table.score(&mv, Color::White), 0);
 }
 
 #[test]
@@ -180,8 +180,8 @@ fn test_history_update_increases_score() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.update(&mv, 3);
-    assert!(table.score(&mv) > 0);
+    table.update(&mv, Color::White, 3);
+    assert!(table.score(&mv, Color::White) > 0);
 }
 
 #[test]
@@ -189,9 +189,9 @@ fn test_history_update_uses_depth_cubed_bonus() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.update(&mv, 3);
+    table.update(&mv, Color::White, 3);
 
-    assert_eq!(table.score(&mv), 27);
+    assert_eq!(table.score(&mv, Color::White), 27);
 }
 
 #[test]
@@ -199,9 +199,9 @@ fn test_history_penalize_uses_depth_squared_penalty() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.penalize(&mv, 4);
+    table.penalize(&mv, Color::White, 4);
 
-    assert_eq!(table.score(&mv), -16);
+    assert_eq!(table.score(&mv, Color::White), -16);
 }
 
 #[test]
@@ -210,10 +210,10 @@ fn test_history_higher_depth_higher_bonus() {
     let mv1 = make_move((1, 4), (3, 4));
     let mv2 = make_move((1, 3), (3, 3));
 
-    table.update(&mv1, 2); // depth 2: bonus = 8
-    table.update(&mv2, 4); // depth 4: bonus = 64
+    table.update(&mv1, Color::White, 2); // depth 2: bonus = 8
+    table.update(&mv2, Color::White, 4); // depth 4: bonus = 64
 
-    assert!(table.score(&mv2) > table.score(&mv1));
+    assert!(table.score(&mv2, Color::White) > table.score(&mv1, Color::White));
 }
 
 #[test]
@@ -221,10 +221,10 @@ fn test_history_accumulates() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.update(&mv, 2);
-    let score1 = table.score(&mv);
-    table.update(&mv, 2);
-    let score2 = table.score(&mv);
+    table.update(&mv, Color::White, 2);
+    let score1 = table.score(&mv, Color::White);
+    table.update(&mv, Color::White, 2);
+    let score2 = table.score(&mv, Color::White);
 
     assert!(score2 > score1);
 }
@@ -234,10 +234,10 @@ fn test_history_decay_reduces_scores() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.update(&mv, 5);
-    let before = table.score(&mv);
+    table.update(&mv, Color::White, 5);
+    let before = table.score(&mv, Color::White);
     table.decay();
-    let after = table.score(&mv);
+    let after = table.score(&mv, Color::White);
 
     assert!(after < before);
 }
@@ -247,10 +247,10 @@ fn test_history_reset_clears() {
     let mut table = HistoryTable::new();
     let mv = make_move((1, 4), (3, 4));
 
-    table.update(&mv, 5);
+    table.update(&mv, Color::White, 5);
     table.reset();
 
-    assert_eq!(table.score(&mv), 0);
+    assert_eq!(table.score(&mv, Color::White), 0);
 }
 
 // ============================================================================

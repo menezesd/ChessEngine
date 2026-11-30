@@ -97,6 +97,16 @@ fn test_see_king_cannot_recapture_defended() {
 }
 
 #[test]
+fn see_prefers_a_free_king_recapture_over_a_queen_recapture() {
+    let mut board =
+        Board::from_fen("rn2kb1r/pp2pp2/4P3/1Pp4p/2p1Pq2/P7/2PP3P/RN1Q1RK1 w kq - 0 17");
+    let capture = board.parse_move("e6f7").unwrap();
+
+    // Kxf7 wins the pawn outright. Qxf7 allows Rxf7 by clearing the f-file.
+    assert_eq!(board.see(capture.from(), capture.to()), 0);
+}
+
+#[test]
 fn see_ignores_recapture_that_exposes_own_king() {
     // f5xe6 opens the f-file, so Black is in check from Rf1. Although the
     // queen on e8 attacks e6 geometrically, ...Qxe6 is not a legal reply

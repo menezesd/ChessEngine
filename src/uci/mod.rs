@@ -72,7 +72,7 @@ fn parse_position_source<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Resul
             for field in &mut fields {
                 *field = parts.next().ok_or(UciError::MissingParts)?;
             }
-            let board = Board::try_from_fen(&fields.join(" "))?;
+            let board = Board::try_from_fen_fields(&fields)?;
             board.validate_king_counts()?;
             Ok(board)
         }
@@ -100,13 +100,11 @@ fn apply_position_moves<'a>(
 /// Supports both "position startpos" and "position fen <fen>" formats,
 /// optionally followed by "moves <move1> <move2> ...".
 pub fn try_parse_position_command(board: &mut Board, parts: &[&str]) -> Result<(), UciError> {
-    parse_position_tokens(board, parts.iter().copied().skip(1))
+    *board = parse_position_tokens(parts.iter().copied().skip(1))?;
+    Ok(())
 }
 
-fn parse_position_tokens<'a>(
-    board: &mut Board,
-    mut parts: impl Iterator<Item = &'a str>,
-) -> Result<(), UciError> {
+fn parse_position_tokens<'a>(mut parts: impl Iterator<Item = &'a str>) -> Result<Board, UciError> {
     let mut parsed_board = parse_position_source(&mut parts)?;
     match parts.next() {
         Some("moves") => apply_position_moves(&mut parsed_board, parts)?,
@@ -118,8 +116,7 @@ fn parse_position_tokens<'a>(
         None => {}
     }
 
-    *board = parsed_board;
-    Ok(())
+    Ok(parsed_board)
 }
 
 /// Parse a UCI position command, printing errors to stderr on failure.

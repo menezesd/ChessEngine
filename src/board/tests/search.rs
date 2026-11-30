@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::board::search::{find_best_move, search, SearchConfig, SearchState, MATE_SCORE};
-use crate::board::{Board, Piece, SearchClock, EMPTY_MOVE};
+use crate::board::{Board, Color, Piece, SearchClock, EMPTY_MOVE};
 
 // ============================================================================
 // Alpha-beta search tests
@@ -53,6 +53,26 @@ fn material_pruning_does_not_hide_a_shorter_forced_mate() {
 }
 
 #[test]
+fn iterative_search_stops_after_confirming_a_mate_in_two() {
+    let mut board = Board::from_fen("8/8/8/3K4/8/4kp1R/7Q/8 w - - 0 1");
+    let mut state = SearchState::new(1);
+    let stop = AtomicBool::new(false);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&reports);
+    let config = SearchConfig::depth(12).with_info_callback(Arc::new(move |info| {
+        received.lock().unwrap().push((info.depth, info.mate_in));
+    }));
+
+    let result = search(&mut board, &mut state, config, &stop);
+
+    assert_eq!(result.best_move.unwrap().to_string(), "h2g2");
+    let reports = reports.lock().unwrap();
+    let (depth, mate) = *reports.last().unwrap();
+    assert_eq!(mate, Some(2));
+    assert!((3..12).contains(&depth));
+}
+
+#[test]
 fn root_pvs_pruning_does_not_hide_forced_mate() {
     // Nb3! is a later root move in the normal ordering.  Its first PVS probe
     // searches Black with a narrow, deeply negative window.  Static pruning
@@ -75,6 +95,7 @@ fn preloop_pruning_does_not_skip_forced_reply_extension() {
     // depth-6 search missed the mate.
     let mut board = Board::from_fen("7k/4K1pp/7N/8/8/8/8/B7 w - - 0 1");
     let mut state = SearchState::new(1);
+    state.params_mut().futility_margin = 100;
     let stop = AtomicBool::new(false);
 
     let best = find_best_move(&mut board, &mut state, 6, &stop).unwrap();
@@ -818,7 +839,7 @@ fn history_scores_updated() {
     // Common opening moves should have history scores
     let e2e4 = board.parse_move("e2e4").ok();
     if let Some(mv) = e2e4 {
-        let score = state.tables.history_score(&mv);
+        let score = state.tables.history_score(&mv, Color::White);
         // Score might be 0 or positive depending on whether this move caused cutoffs
         let _ = score;
     }
@@ -972,8 +993,8 @@ fn history_table_bounds() {
     // Test with edge case indices - Ra1 to h8 (an impossible quiet move but valid indices)
     let mv = board.parse_move("a2a4").unwrap();
 
-    state.tables.history.update(&mv, 10);
-    let score = state.tables.history.score(&mv);
+    state.tables.history.update(&mv, Color::White, 10);
+    let score = state.tables.history.score(&mv, Color::White);
     assert!(score > 0);
 }
 
@@ -986,10 +1007,10 @@ fn history_table_saturating_add() {
 
     // Update many times to test saturation
     for _ in 0..1000 {
-        state.tables.history.update(&mv, 10);
+        state.tables.history.update(&mv, Color::White, 10);
     }
 
-    let score = state.tables.history.score(&mv);
+    let score = state.tables.history.score(&mv, Color::White);
     // Should be positive and not overflow
     assert!(score > 0, "Score should be positive after many updates");
 }

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use crate::board::search::DEFAULT_MAX_DEPTH;
 use crate::engine::time::{build_search_request, TimeConfig, TimeControl};
 use crate::engine::SearchParams as EngineSearchParams;
@@ -31,10 +33,10 @@ impl UciSession {
             .then_some(1)
         });
         let go_ponder = params.ponder;
-        // An unconstrained bare `go` has the same lifecycle as `go infinite`:
-        // even if the finite internal depth cap is reached, wait for `stop`
-        // before publishing a result.
-        let go_infinite = matches!(time_control, TimeControl::Infinite);
+        // Bare `go` waits for stop. A bare ponder search has no clock
+        // either, but a completed result is released by ponderhit.
+        let go_infinite =
+            params.infinite || (!go_ponder && matches!(time_control, TimeControl::Infinite));
         let nodes = if go_infinite { None } else { params.nodes };
 
         let time_config = TimeConfig {
@@ -80,6 +82,9 @@ impl UciSession {
 
     /// Handle the "go" command - start a search.
     pub(super) fn handle_go(&mut self, params: &GoParams) {
+        // Command preparation and thread startup use the same clock budget
+        // as the search itself.
+        let start = Instant::now();
         // Stop any active search before touching the search state: the
         // search thread holds the state lock while running, so calling
         // `set_max_nodes` first would block the protocol loop forever.
@@ -101,9 +106,8 @@ impl UciSession {
             plan.depth_hint,
         );
 
-        self.engine.start_search(plan.search_params, move |result| {
-            print_bestmove_with_ponder(result);
-        });
+        self.engine
+            .start_search_at(plan.search_params, start, print_bestmove_with_ponder);
     }
 }
 
@@ -115,13 +119,13 @@ fn requested_depth(params: &GoParams) -> Option<u32> {
     params
         .depth
         .map(clamp_requested_depth)
-        .or_else(|| params.nodes.map(|_| DEFAULT_MAX_DEPTH))
         .or_else(|| {
             params
                 .mate
                 .filter(|mate_moves| *mate_moves > 0)
                 .map(|mate| clamp_requested_depth(mate.saturating_mul(PLIES_PER_MATE_MOVE)))
         })
+        .or_else(|| params.nodes.map(|_| DEFAULT_MAX_DEPTH))
 }
 
 fn clamp_requested_depth(depth: u32) -> u32 {
@@ -191,14 +195,24 @@ mod tests {
     }
 
     #[test]
-    fn requested_depth_uses_default_depth_for_node_limited_search() {
+    fn node_budget_preserves_the_requested_mate_depth() {
         let params = GoParams {
             nodes: Some(100),
             mate: Some(2),
             ..Default::default()
         };
 
-        assert_eq!(requested_depth(&params), Some(DEFAULT_MAX_DEPTH));
+        let mut session = UciSession::new(1);
+        let plan = session.build_go_plan(&params, true);
+        assert_eq!(plan.search_params.depth, Some(4));
+        assert_eq!(plan.max_nodes, 100);
+        assert_eq!(
+            requested_depth(&GoParams {
+                mate: None,
+                ..params
+            }),
+            Some(DEFAULT_MAX_DEPTH)
+        );
     }
 
     #[test]
@@ -260,5 +274,18 @@ mod tests {
         assert_eq!(plan.search_params.soft_time_ms, 0);
         assert_eq!(plan.search_params.hard_time_ms, 0);
         assert_eq!(plan.max_nodes, 0);
+    }
+
+    #[test]
+    fn expired_movetime_still_creates_a_finite_search() {
+        let Some(crate::uci::command::UciCommand::Go(params)) =
+            crate::uci::command::parse_uci_command("go movetime -1")
+        else {
+            panic!("expected go command");
+        };
+        let mut session = UciSession::new(1);
+        let plan = session.build_go_plan(&params, true);
+        assert!(!plan.search_params.infinite);
+        assert!((1..=10).contains(&plan.hard_time_ms));
     }
 }

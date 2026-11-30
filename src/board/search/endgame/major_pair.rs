@@ -1,17 +1,18 @@
-//! Build-time solver for rook versus any other non-pawn piece.
+//! Build-time solver for a rook or queen versus another non-pawn piece.
 //! The distance is measured in plies to a winning capture or checkmate.
 use super::indexing::{
-    major_index, RookPosition as Position, KING_ANCHORS, NO_WIN, ROOK_POSITION_COUNT as STATES,
+    major_index, on_diagonal, MajorPairPosition as Position, CONVERSION_MATE_IN_ONE,
+    MAJOR_PAIR_POSITION_COUNT as STATES, NO_WIN,
 };
-use super::{bishop_attacks, bit, knight_attacks, rook_attacks, squares};
+use super::{bishop_attacks, bit, knight_attacks, rook_attacks, squares, KING_PAIRS};
 use std::collections::VecDeque;
 
-const OPPONENT: usize = 0;
-const ROOK: usize = 1;
+const OTHER: usize = 0;
+const MAJOR: usize = 1;
 const MAX_REPLIES: usize = 35;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Opponent {
+pub(super) enum Piece {
     Knight,
     Bishop,
     Rook,
@@ -19,12 +20,27 @@ pub(super) enum Opponent {
 }
 
 impl Position {
-    fn from_index(index: usize) -> Self {
+    fn from_index<const SAME_MATERIAL: bool>(state: usize) -> Self {
+        let index = if SAME_MATERIAL { state * 2 + 1 } else { state };
         Self {
-            kings: [KING_ANCHORS[index >> 19], (index >> 13) & 63],
+            kings: KING_PAIRS[index >> 13],
             pieces: [(index >> 1) & 63, (index >> 7) & 63],
             turn: index & 1,
         }
+    }
+
+    fn solver_index<const SAME_MATERIAL: bool>(self) -> usize {
+        if SAME_MATERIAL {
+            self.same_material_index()
+        } else {
+            self.index()
+        }
+    }
+
+    fn side_has_reflection(self, side: usize) -> bool {
+        let (king, piece) = (self.kings[side], self.pieces[side]);
+        (on_diagonal(king) && on_diagonal(piece))
+            || (on_diagonal(king ^ 7) && on_diagonal(piece ^ 7))
     }
 
     fn occupancy(self) -> u64 {
@@ -43,29 +59,31 @@ impl Position {
 
 struct Attacks<'a> {
     king: &'a [u64; 64],
-    opponent: Opponent,
+    opponent: Piece,
+    major: Piece,
     knight: [u64; 64],
 }
 
 impl<'a> Attacks<'a> {
-    fn new(king: &'a [u64; 64], opponent: Opponent) -> Self {
+    fn new(king: &'a [u64; 64], opponent: Piece, major: Piece) -> Self {
         Self {
             king,
             opponent,
+            major,
             knight: std::array::from_fn(knight_attacks),
         }
     }
 
     fn piece(&self, side: usize, square: usize, occupancy: u64) -> u64 {
-        match if side == ROOK {
-            Opponent::Rook
+        match if side == MAJOR {
+            self.major
         } else {
             self.opponent
         } {
-            Opponent::Knight => self.knight[square],
-            Opponent::Bishop => bishop_attacks(square, occupancy),
-            Opponent::Rook => rook_attacks(square, occupancy),
-            Opponent::Queen => rook_attacks(square, occupancy) | bishop_attacks(square, occupancy),
+            Piece::Knight => self.knight[square],
+            Piece::Bishop => bishop_attacks(square, occupancy),
+            Piece::Rook => rook_attacks(square, occupancy),
+            Piece::Queen => rook_attacks(square, occupancy) | bishop_attacks(square, occupancy),
         }
     }
 
@@ -79,61 +97,76 @@ impl<'a> Attacks<'a> {
 
 /// The capture leaves the losing side with a bare king. Its reply can
 /// still draw by stalemate or by taking the rook.
-fn winning_capture(
-    child: Position,
-    opponent: Opponent,
-    rook_distances: &[u8],
-    queen_distances: &[u8],
-) -> bool {
-    if child.turn != OPPONENT && matches!(opponent, Opponent::Knight | Opponent::Bishop) {
-        return false;
-    }
+fn winning_capture(child: Position, pieces: &Attacks<'_>, rook: &[u8], queen: &[u8]) -> bool {
     let mover = child.turn ^ 1;
+    let piece = if mover == OTHER {
+        pieces.opponent
+    } else {
+        pieces.major
+    };
+    let distances = match piece {
+        Piece::Rook => rook,
+        Piece::Queen => queen,
+        _ => return false,
+    };
     let index = major_index(
         child.kings[mover],
         child.kings[child.turn],
         child.pieces[mover],
         false,
     );
-    let distances = if mover == OPPONENT && opponent == Opponent::Queen {
-        queen_distances
-    } else {
-        rook_distances
-    };
     distances[index] != NO_WIN
 }
 
 // Zero means unresolved or drawn. For decisive positions the sign gives
 // the side-to-move result and the magnitude is one plus the distance.
+// Mate in one has its own value in the exported table.
 pub(super) fn solve(
     king_attacks: &[u64; 64],
     rook_distances: &[u8],
     queen_distances: &[u8],
-    opponent: Opponent,
+    opponent: Piece,
+    major: Piece,
 ) -> Vec<i8> {
-    let attacks = Attacks::new(king_attacks, opponent);
-    let mut distance = vec![0i8; STATES];
-    let mut outdegree = vec![0u8; STATES];
+    let attacks = Attacks::new(king_attacks, opponent, major);
+    if opponent == major {
+        solve_positions::<true>(&attacks, rook_distances, queen_distances)
+    } else {
+        solve_positions::<false>(&attacks, rook_distances, queen_distances)
+    }
+}
+
+fn solve_positions<const SAME_MATERIAL: bool>(
+    attacks: &Attacks<'_>,
+    rook_distances: &[u8],
+    queen_distances: &[u8],
+) -> Vec<i8> {
+    let states = if SAME_MATERIAL { STATES / 2 } else { STATES };
+    let mut distance = vec![0i8; states];
+    let mut outdegree = vec![0u8; states];
     let mut queue = VecDeque::new();
     let mut capture_wins = Vec::new();
-    for state in 0..STATES {
-        let pos = Position::from_index(state);
+    for state in 0..states {
+        let pos = Position::from_index::<SAME_MATERIAL>(state);
         let occupied = pos.occupancy();
         let mover = pos.turn;
         let other = mover ^ 1;
         if occupied.count_ones() != 4
-            || pos.index() != state
+            || pos.solver_index::<SAME_MATERIAL>() != state
             || attacks.checked(pos, other, occupied)
         {
             continue;
         }
 
+        // Only a reflection fixing both stationary enemy pieces can
+        // identify two replies to the same position.
+        let deduplicate = pos.side_has_reflection(other);
         let own = bit(pos.kings[mover]) | bit(pos.pieces[mover]);
         let targets = !own & !bit(pos.kings[other]);
         let captures = bit(pos.pieces[other]);
         let king = attacks.king[pos.kings[mover]] & targets;
         let piece = attacks.piece(mover, pos.pieces[mover], occupied) & targets;
-        let mut seen = [STATES; MAX_REPLIES];
+        let mut seen = [states; MAX_REPLIES];
         let mut unique = 0;
         let mut draw_captures = 0;
         for (moving_king, target) in squares(king)
@@ -148,14 +181,18 @@ pub(super) fn solve(
                 if attacks.king[child.kings[mover]] & bit(pos.kings[other]) != 0 {
                     continue;
                 }
-                if winning_capture(child, attacks.opponent, rook_distances, queen_distances) {
+                if winning_capture(child, attacks, rook_distances, queen_distances) {
                     distance[state] = 2;
                     capture_wins.push(state as u32);
                     break;
                 }
                 draw_captures += 1;
             } else if !attacks.checked(child, mover, after) {
-                let index = child.index();
+                if !deduplicate {
+                    unique += 1;
+                    continue;
+                }
+                let index = child.solver_index::<SAME_MATERIAL>();
                 if !seen[..unique].contains(&index) {
                     seen[unique] = index;
                     unique += 1;
@@ -175,14 +212,16 @@ pub(super) fn solve(
     // the longest resistance.
     queue.extend(capture_wins);
 
+    let mut mates_in_one = Vec::new();
     while let Some(state) = queue.pop_front() {
-        let pos = Position::from_index(state as usize);
+        let pos = Position::from_index::<SAME_MATERIAL>(state as usize);
         let value = distance[state as usize];
         let mover = pos.turn ^ 1;
+        let deduplicate = pos.side_has_reflection(pos.turn);
         let occupied = pos.occupancy();
         let king = attacks.king[pos.kings[mover]] & !occupied;
         let piece = attacks.piece(mover, pos.pieces[mover], occupied) & !occupied;
-        let mut seen = [STATES; MAX_REPLIES];
+        let mut seen = [states; MAX_REPLIES];
         let mut unique = 0;
         for (moving_king, target) in squares(king)
             .map(|sq| (true, sq))
@@ -194,12 +233,20 @@ pub(super) fn solve(
                 continue;
             }
             previous.turn = mover;
-            let index = previous.index();
-            if distance[index] != 0 || seen[..unique].contains(&index) {
+            let index = previous.solver_index::<SAME_MATERIAL>();
+            if value == -1 {
+                mates_in_one.push(index);
+            }
+            if distance[index] != 0 {
                 continue;
             }
-            seen[unique] = index;
-            unique += 1;
+            if deduplicate {
+                if seen[..unique].contains(&index) {
+                    continue;
+                }
+                seen[unique] = index;
+                unique += 1;
+            }
             if value < 0 {
                 distance[index] = 1 - value;
             } else {
@@ -212,6 +259,11 @@ pub(super) fn solve(
             }
             queue.push_back(index as u32);
         }
+    }
+    assert!(!distance.contains(&CONVERSION_MATE_IN_ONE));
+    for state in mates_in_one {
+        debug_assert!(matches!(distance[state], 2 | CONVERSION_MATE_IN_ONE));
+        distance[state] = CONVERSION_MATE_IN_ONE;
     }
     distance
 }

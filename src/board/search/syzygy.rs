@@ -80,17 +80,20 @@ impl Tablebases {
         (max_pieces > 0).then_some(max_pieces)
     }
 
-    pub(super) fn may_cover(&self, board: &Board) -> bool {
+    fn within_probe_domain(board: &Board, max_pieces: u32) -> bool {
         board.castling_rights == 0
-            && (3..=self.max_pieces.min(7)).contains(&board.all_occupied.popcount())
+            && (3..=max_pieces).contains(&board.all_occupied.popcount())
             && board.halfmove_clock() < FIFTY_MOVE_RULE_HALFMOVES
     }
 
-    fn valid_root(&self, board: &Board) -> bool {
-        self.may_cover(board)
-            && Color::BOTH
-                .iter()
-                .all(|&side| board.piece_count(side, Piece::King) == 1)
+    pub(super) fn may_rank_root(&self, board: &Board) -> bool {
+        self.max_pieces > 0 && Self::within_probe_domain(board, self.max_pieces.min(7) + 1)
+    }
+
+    fn valid_position(board: &Board) -> bool {
+        Color::BOTH
+            .iter()
+            .all(|&side| board.piece_count(side, Piece::King) == 1)
             && !board.is_in_check(board.side_to_move().opponent())
             && board.all_pieces_of_type(Piece::Pawn).0 & FIRST_OR_LAST_RANK == 0
     }
@@ -101,7 +104,10 @@ impl Tablebases {
         allowed_moves: &[Move],
         line_count: usize,
     ) -> Option<Vec<(Move, i32)>> {
-        if allowed_moves.is_empty() || !self.valid_root(board) {
+        if allowed_moves.is_empty()
+            || !Self::within_probe_domain(board, self.max_pieces.min(7))
+            || !Self::valid_position(board)
+        {
             return None;
         }
         let pawns = board.all_pieces_of_type(Piece::Pawn).0;
@@ -192,7 +198,15 @@ impl Tablebases {
         allowed_moves: &[Move],
         line_count: usize,
     ) -> Option<Vec<(Move, i32)>> {
-        if allowed_moves.is_empty() || !self.valid_root(board) {
+        if allowed_moves.is_empty() || !self.may_rank_root(board) || !Self::valid_position(board) {
+            return None;
+        }
+        // A capture can enter the tables from one piece above their coverage.
+        // Unprobed replies retain the full WDL bounds, so they cannot displace
+        // a proven win or turn a known draw into a falsely proven best move.
+        if board.all_occupied.popcount() > self.max_pieces.min(7)
+            && !allowed_moves.iter().any(|mv| mv.is_capture())
+        {
             return None;
         }
         let mut ranked = Vec::with_capacity(allowed_moves.len());
@@ -224,7 +238,8 @@ impl Tablebases {
     }
 
     fn wdl_move_bounds(&self, child: &Board) -> Option<(i32, i32)> {
-        if !self.valid_root(child) {
+        if !Self::within_probe_domain(child, self.max_pieces.min(7)) || !Self::valid_position(child)
+        {
             return None;
         }
         let ep = en_passant_square(child);

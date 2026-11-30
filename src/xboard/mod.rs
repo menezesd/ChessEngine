@@ -21,7 +21,7 @@ mod state;
 
 use crate::board::Move;
 use command::{parse_xboard_command, XBoardCommand};
-use output::format_move;
+use output::{format_move, format_pong};
 pub use state::XBoardHandler;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::Ordering;
@@ -48,12 +48,21 @@ impl XBoardHandler {
             }
         });
 
+        let mut pending_pings = Vec::new();
         loop {
             match commands.recv_timeout(Duration::from_millis(5)) {
                 Ok(line) => {
                     if let Some(cmd) = parse_xboard_command(&line) {
-                        if let Some(response) = self.process_command(&cmd) {
-                            self.publish_response(&mut stdout, &response);
+                        match cmd {
+                            // CECP orders an active foreground move before pong.
+                            XBoardCommand::Ping(n) if self.thinking.is_some() => {
+                                pending_pings.push(n);
+                            }
+                            _ => {
+                                if let Some(response) = self.process_command(&cmd) {
+                                    self.publish_response(&mut stdout, &response);
+                                }
+                            }
                         }
                         if matches!(cmd, XBoardCommand::Quit) {
                             break;
@@ -74,10 +83,14 @@ impl XBoardHandler {
                     self.publish_response(&mut stdout, &response);
                 }
             }
+            if self.thinking.is_none() && !pending_pings.is_empty() {
+                for n in pending_pings.drain(..) {
+                    writeln!(stdout, "{}", format_pong(n)).ok();
+                }
+                stdout.flush().ok();
+            }
         }
-        self.stop_thinking();
-        self.stop_ponder();
-        self.stop_analyze();
+        self.stop_searches();
     }
 
     fn publish_response(&mut self, stdout: &mut io::Stdout, response: &CommandResponse) {
@@ -111,15 +124,33 @@ impl XBoardHandler {
         Some(response.text)
     }
 
+    fn stop_searches(&mut self) {
+        self.stop_thinking();
+        self.stop_ponder();
+        self.stop_analyze();
+    }
+
     fn process_command(&mut self, cmd: &XBoardCommand) -> Option<CommandResponse> {
+        match cmd {
+            XBoardCommand::Sd(depth)
+                if handler::normalized_search_depth(*depth) != self.max_depth =>
+            {
+                self.stop_searches();
+            }
+            XBoardCommand::St(seconds) if self.time_per_move_sec != Some(*seconds) => {
+                self.stop_thinking();
+            }
+            XBoardCommand::Level { .. } | XBoardCommand::LevelWithFractionalIncrement { .. } => {
+                self.stop_thinking();
+            }
+            _ => {}
+        }
         // Position and mode changes invalidate a running result. Join before
         // touching the board or locking search state so no stale move can
         // be published and no command waits for an uninterruptible search.
         if matches!(
             cmd,
             XBoardCommand::New
-                | XBoardCommand::SetBoard(_)
-                | XBoardCommand::UserMove(_)
                 | XBoardCommand::Go
                 | XBoardCommand::Force
                 | XBoardCommand::PlayOther
@@ -134,9 +165,7 @@ impl XBoardHandler {
                 | XBoardCommand::Quit
                 | XBoardCommand::Memory(_)
         ) {
-            self.stop_thinking();
-            self.stop_ponder();
-            self.stop_analyze();
+            self.stop_searches();
         }
 
         let response = if matches!(cmd, XBoardCommand::MoveNow) {

@@ -50,6 +50,15 @@ perft depth 4    # Verify move generation
 go wtime 600000 btime 600000 winc 2000 binc 2000
 ```
 
+### Profile-guided release build
+
+With `python-chess` installed and the active Rust toolchain's
+`llvm-tools-preview` component available, run `python3 scripts/build_pgo.py`.
+The script profiles the default engine on positions from the test suites
+and writes the optimized executable to `target/pgo/chess_engine` on macOS
+and Linux, or `target/pgo/chess_engine.exe` on Windows. Pass
+`--output-dir` to select a different destination.
+
 ## Library usage
 Use the crate directly when you need programmatic access:
 ```rust
@@ -73,14 +82,23 @@ if let Some(best) = find_best_move(&mut board, &mut state, 6, &stop) {
   adjust how conservative the engine is with time usage.
 - **Limits:** `Max Nodes` and `MultiPV` control search scope and number of
   principal variations returned.
+- **Pruning preset:** The default search prunes aggressively for playing
+  strength. Setting the environment variable `SEARCH_STYLE=conservative`
+  before starting the engine selects the older preset. It lost clearly in
+  engine matches, but it finds most composed mates that start with a quiet
+  move at a lower depth.
 - **Ponder:** Enable with `setoption name Ponder value true` and use `ponderhit`
   when the GUI transitions from pondering to actual search.
-- **Endgames:** Built-in tables cover a pawn, rook, queen, bishop and knight,
+- **Endgames:** Built-in tables cover a pawn, rook, queen, bishop with knight,
   opposite-color bishop pair, or two knights against a bare king. A rook versus
   a pawn, knight, bishop, rook, or queen uses the exact distance to a winning
-  capture, pawn move, or checkmate. Compilation generates the tables. Search
-  respects the fifty-move clock, reports mating lines when their distance is
-  known, and recognizes the wrong-bishop rook-pawn fortress.
+  capture, pawn move, or checkmate. Queen versus pawn has exact coverage for
+  rook and bishop pawns one move from promotion, including underpromotions.
+  Compilation folds pawnless positions under all eight board symmetries
+  and indexes rook versus rook from the side to move. Packed blocks share
+  distance palettes. Search respects the fifty-move
+  clock, reports mating lines when their distance is known, and recognizes
+  the wrong-bishop rook-pawn fortress.
 
 The default engine uses 60% fast handcrafted evaluation (HCE) and 40%
 embedded NNUE throughout the search. Set `UseNNUE` to `false` for HCE
@@ -92,6 +110,16 @@ setting its NNUE percentage. A zero static blend selects HCE.
 Build with `--no-default-features` to omit the embedded network. Set either
 external file, then enable `UseNNUE` to load it in that build.
 
+### Complete self-generated four-piece tables
+
+Build with `cargo build --release --features full_endgames` to include all
+30 four-piece material classes. The build script solves every class from
+the chess rules, including pawn races with en passant and underpromotions.
+These tables follow the fifty-move clock and cover positions once castling
+rights are gone. The standard build retains the smaller core set.
+In a full build, `setoption name UseFullEndgames value false` switches
+search back to the core tables. Use the standard build for a smaller executable.
+
 ### Optional Syzygy tablebases
 
 With a C compiler available, build with
@@ -102,7 +130,8 @@ Set the option to `<empty>` to disable probing.
 
 The engine probes covered root positions of up to seven pieces using the
 current fifty-move clock and honors `searchmoves` and `MultiPV`. It can use
-WDL files alone when they prove the result for the requested moves. During
+WDL files alone when they prove the result for the requested moves, including
+when a capture from a larger root position enters the loaded tables. During
 search it also probes WDL after a pawn move or capture resets the clock.
 The files are downloaded separately. The Rust library API exposes
 `SearchState::set_syzygy_path` for one configured search state per process.

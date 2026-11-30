@@ -3,22 +3,27 @@
 //! The attacker chooses the shortest winning line. The defender chooses
 //! the longest line, or draws if any reply escapes the winning set.
 
+#[cfg(feature = "full_endgames")]
+#[path = "complete.rs"]
+mod complete;
 #[path = "index.rs"]
 mod indexing;
+#[path = "major_pair.rs"]
+mod major_pair;
+#[path = "major_pawn.rs"]
+mod major_pawn;
 #[path = "minor.rs"]
 mod minor;
 #[path = "pack.rs"]
 mod pack;
-#[path = "rook.rs"]
-mod rook;
-#[path = "rook_pawn.rs"]
-mod rook_pawn;
 
 use indexing::{
-    clock_entry, major_index, pawn_index, CLOCK_DISTANCE_MASK, MAJOR_POSITION_COUNT, NO_WIN,
-    PAWN_POSITION_COUNT,
+    clock_entry, major_index, on_diagonal, pawn_index, CLOCK_DISTANCE_MASK, MAJOR_POSITION_COUNT,
+    NO_WIN, PAWN_POSITION_COUNT,
 };
 use std::ops::Range;
+
+const KING_PAIRS: [[usize; 2]; indexing::KING_PAIR_COUNT] = indexing::king_pair_tables().1;
 
 #[derive(Clone, Copy)]
 enum Reply {
@@ -148,70 +153,67 @@ fn major_graph(queen: bool, attacks: &[u64; 64]) -> (Vec<Position>, Vec<Reply>, 
     let mut positions = Vec::new();
     let mut replies = Vec::new();
     let mut mate = vec![NO_WIN; MAJOR_POSITION_COUNT];
-    for rank in 0..4 {
-        for file in 0..4 {
-            let major = rank * 8 + file;
-            for king in squares(!bit(major)) {
-                let major_attacks = |occupied| {
-                    let straight = rook_attacks(major, occupied);
-                    if queen {
-                        straight | bishop_attacks(major, occupied)
-                    } else {
-                        straight
-                    }
-                };
-                let defended = major_attacks(bit(king));
-                let defender_squares = !(bit(major) | bit(king) | attacks[king]);
-                for defender in squares(defender_squares) {
-                    let checked = defended & bit(defender) != 0;
-                    if !checked {
-                        let start = replies.len();
-                        let occupied = bit(king) | bit(defender);
-                        for target in
-                            squares(attacks[king] & !(bit(major) | occupied | attacks[defender]))
-                        {
-                            replies.push(Reply::Position {
-                                index: major_index(target, defender, major, false),
-                                pawn_move: false,
-                            });
-                        }
-                        for target in squares(major_attacks(occupied) & !occupied) {
-                            replies.push(Reply::Position {
-                                index: major_index(king, defender, target, false),
-                                pawn_move: false,
-                            });
-                        }
-                        if start < replies.len() {
-                            positions.push(Position {
-                                index: major_index(king, defender, major, true),
-                                attacking: true,
-                                replies: start..replies.len(),
-                            });
-                        }
-                    }
-
-                    let start = replies.len();
-                    for target in squares(attacks[defender] & !(bit(king) | attacks[king])) {
-                        if target == major {
-                            replies.push(Reply::Draw);
-                        } else if defended & bit(target) == 0 {
-                            replies.push(Reply::Position {
-                                index: major_index(king, target, major, true),
-                                pawn_move: false,
-                            });
-                        }
-                    }
-                    let defender_index = major_index(king, defender, major, false);
-                    if start < replies.len() {
-                        positions.push(Position {
-                            index: defender_index,
-                            attacking: false,
-                            replies: start..replies.len(),
-                        });
-                    } else if checked {
-                        mate[defender_index] = 0;
-                    }
+    for [defender, king] in KING_PAIRS {
+        let diagonal = on_diagonal(defender) && on_diagonal(king);
+        for major in squares(!(bit(king) | bit(defender))) {
+            if diagonal && major / 8 > major % 8 {
+                continue;
+            }
+            let major_attacks = |occupied| {
+                let straight = rook_attacks(major, occupied);
+                if queen {
+                    straight | bishop_attacks(major, occupied)
+                } else {
+                    straight
                 }
+            };
+            let defended = major_attacks(bit(king));
+            let defender_index = major_index(king, defender, major, false);
+            let checked = defended & bit(defender) != 0;
+            if !checked {
+                let start = replies.len();
+                let occupied = bit(king) | bit(defender);
+                for target in squares(attacks[king] & !(bit(major) | occupied | attacks[defender]))
+                {
+                    replies.push(Reply::Position {
+                        index: major_index(target, defender, major, false),
+                        pawn_move: false,
+                    });
+                }
+                for target in squares(major_attacks(occupied) & !occupied) {
+                    replies.push(Reply::Position {
+                        index: major_index(king, defender, target, false),
+                        pawn_move: false,
+                    });
+                }
+                if start < replies.len() {
+                    positions.push(Position {
+                        index: defender_index + 1,
+                        attacking: true,
+                        replies: start..replies.len(),
+                    });
+                }
+            }
+
+            let start = replies.len();
+            for target in squares(attacks[defender] & !(bit(king) | attacks[king])) {
+                if target == major {
+                    replies.push(Reply::Draw);
+                } else if defended & bit(target) == 0 {
+                    replies.push(Reply::Position {
+                        index: major_index(king, target, major, true),
+                        pawn_move: false,
+                    });
+                }
+            }
+            if start < replies.len() {
+                positions.push(Position {
+                    index: defender_index,
+                    attacking: false,
+                    replies: start..replies.len(),
+                });
+            } else if checked {
+                mate[defender_index] = 0;
             }
         }
     }
@@ -429,13 +431,16 @@ fn solve_pawn_clock(positions: &[Position], replies: &[Reply], mates: &[u8]) -> 
     )
 }
 
-pub fn generate() -> [(&'static str, Vec<u8>); 10] {
+pub fn generate() -> [(&'static str, Vec<u8>); 14 + cfg!(feature = "full_endgames") as usize] {
     let attacks = std::array::from_fn(king_attacks);
     let queens = solve_major(true, &attacks);
     let rooks = solve_major(false, &attacks);
-    let (positions, replies, mate) = pawn_graph(&attacks, [&queens, &rooks]);
-    let to_mate = solve(&positions, &replies, mate);
-    let (to_pawn_move, clock) = solve_pawn_clock(&positions, &replies, &to_mate);
+    let (to_mate, to_pawn_move, clock) = {
+        let (positions, replies, mate) = pawn_graph(&attacks, [&queens, &rooks]);
+        let to_mate = solve(&positions, &replies, mate);
+        let (to_pawn_move, clock) = solve_pawn_clock(&positions, &replies, &to_mate);
+        (to_mate, to_pawn_move, clock)
+    };
     assert!(to_mate
         .iter()
         .zip(&to_pawn_move)
@@ -448,44 +453,98 @@ pub fn generate() -> [(&'static str, Vec<u8>); 10] {
         .chain(&queens)
         .chain(&rooks)
         .all(|&mate| mate == NO_WIN || mate < 100));
-    // Solve the four possible promotion outcomes before rook versus pawn.
-    let promotions = [
-        rook::Opponent::Knight,
-        rook::Opponent::Bishop,
-        rook::Opponent::Rook,
-        rook::Opponent::Queen,
-    ]
-    .map(|opponent| rook::solve(&attacks, &rooks, &queens, opponent));
-    let rook_pawn = rook_pawn::solve(
+    #[cfg(feature = "full_endgames")]
+    let full_tables = complete::generate(&attacks, &to_mate, &rooks, &queens);
+    // Solve the pawn's promotion outcomes before the pawn endings.
+    // Rook versus queen serves both pawn endings by exchanging the sides.
+    use major_pair::Piece;
+    let solve_pair =
+        |opponent, major| major_pair::solve(&attacks, &rooks, &queens, opponent, major);
+    let mut rook_knight = solve_pair(Piece::Knight, Piece::Rook);
+    let mut rook_bishop = solve_pair(Piece::Bishop, Piece::Rook);
+    let mut rook_rook = solve_pair(Piece::Rook, Piece::Rook);
+    let rook_queen = solve_pair(Piece::Queen, Piece::Rook);
+    let rook_pawn = major_pawn::solve(
         &attacks,
-        &rook_pawn::LowerTables {
+        &major_pawn::LowerTables {
             pawns: &to_mate,
             rooks: &rooks,
             queens: &queens,
-            promotions: promotions.each_ref().map(Vec::as_slice),
+            queen: false,
+            promotions: major_pawn::PromotionTables {
+                knight: &rook_knight,
+                bishop: &rook_bishop,
+                matching_major: &rook_rook,
+                rook_queen: &rook_queen,
+            },
         },
     );
-    let [rook_knight, rook_bishop, rook_rook, rook_queen] = promotions;
-    // Equal rook positions use the side to move as the designated rook side.
-    let rook_rook: Vec<_> = rook_rook.into_iter().skip(1).step_by(2).collect();
-    let table: Vec<_> = to_mate
-        .into_iter()
-        .zip(to_pawn_move)
-        .flat_map(|(mate, pawn_move)| [mate, pawn_move])
-        .chain(queens)
-        .chain(rooks)
-        .collect();
-    assert_eq!(table.len(), indexing::THREE_PIECE_LENGTH);
+    let (queen_pawn, promotion_codes) = {
+        let queen_knight = solve_pair(Piece::Knight, Piece::Queen);
+        let queen_bishop = solve_pair(Piece::Bishop, Piece::Queen);
+        let queen_queen = solve_pair(Piece::Queen, Piece::Queen);
+        let lower = major_pawn::LowerTables {
+            pawns: &to_mate,
+            rooks: &rooks,
+            queens: &queens,
+            queen: true,
+            promotions: major_pawn::PromotionTables {
+                knight: &queen_knight,
+                bishop: &queen_bishop,
+                matching_major: &queen_queen,
+                rook_queen: &rook_queen,
+            },
+        };
+        (
+            major_pawn::solve(&attacks, &lower),
+            major_pawn::promotion_codes(&attacks, &lower),
+        )
+    };
+    assert_eq!(rook_pawn.len(), indexing::ROOK_PAWN_POSITION_COUNT);
+    assert_eq!(queen_pawn.len(), indexing::QUEEN_PAWN_POSITION_COUNT);
+    assert_eq!(promotion_codes.len(), queen_pawn.len() / 2);
+    assert!(queen_pawn
+        .iter()
+        .all(|&distance| distance.unsigned_abs() <= 101
+            || distance == indexing::CONVERSION_MATE_IN_ONE));
+    // Varying the rook square within a block exposes more repeated patterns
+    // against a knight, bishop, or rook. Keep the solver's canonical indices.
+    for (table, has_turn) in [
+        (&mut rook_knight, true),
+        (&mut rook_bishop, true),
+        (&mut rook_rook, false),
+    ] {
+        for index in 0..table.len() {
+            let reordered = indexing::rook_square_fastest(index, has_turn);
+            if reordered < index {
+                table.swap(index, reordered);
+            }
+        }
+    }
     let [bishop_knight, bishop_pair, knight_pair] = minor::tables(&attacks);
     [
-        ("endgames.bin", table),
+        ("endgame-pawn.bin", pack::pawns(&to_mate, &to_pawn_move)),
+        (
+            "endgame-queen-mate.bin",
+            pack::turn_grouped_distances(
+                queens.into_iter().map(|d| d as i8),
+                indexing::QUEEN_MATE_BLOCK_SIZE,
+            ),
+        ),
+        (
+            "endgame-rook-mate.bin",
+            pack::turn_grouped_distances(
+                rooks.into_iter().map(|d| d as i8),
+                indexing::ROOK_MATE_BLOCK_SIZE,
+            ),
+        ),
         ("endgame-clock.bin", clock),
         ("endgame-bishop-knight.bin", bishop_knight),
         ("endgame-bishop-pair.bin", bishop_pair),
         ("endgame-knight-pair.bin", knight_pair),
         (
             "endgame-rook-knight.bin",
-            pack::distances(&rook_knight, indexing::ROOK_KNIGHT_BLOCK_SIZE),
+            pack::turn_grouped_distances(rook_knight.into_iter(), indexing::ROOK_KNIGHT_BLOCK_SIZE),
         ),
         (
             "endgame-rook-bishop.bin",
@@ -497,11 +556,21 @@ pub fn generate() -> [(&'static str, Vec<u8>); 10] {
         ),
         (
             "endgame-rook-queen.bin",
-            pack::distances(&rook_queen, indexing::ROOK_QUEEN_BLOCK_SIZE),
+            pack::turn_grouped_distances(rook_queen.into_iter(), indexing::ROOK_QUEEN_BLOCK_SIZE),
         ),
         (
             "endgame-rook-pawn.bin",
             pack::distances(&rook_pawn, indexing::ROOK_PAWN_BLOCK_SIZE),
         ),
+        (
+            "endgame-queen-pawn.bin",
+            pack::turn_grouped_distances(queen_pawn.into_iter(), indexing::QUEEN_PAWN_BLOCK_SIZE),
+        ),
+        (
+            "endgame-queen-pawn-promotions.bin",
+            pack::distances(&promotion_codes, indexing::QUEEN_PAWN_BLOCK_SIZE),
+        ),
+        #[cfg(feature = "full_endgames")]
+        ("endgame-complete.bin", full_tables),
     ]
 }

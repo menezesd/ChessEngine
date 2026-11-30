@@ -16,10 +16,6 @@ impl EngineController {
         !params.infinite && !params.ponder
     }
 
-    fn should_spawn_hard_stop_timer(params: &SearchParams) -> bool {
-        Self::is_timed_search(params) && !matches!(params.hard_time_ms, 0 | u64::MAX)
-    }
-
     fn build_deadlines(
         params: &SearchParams,
         start: Instant,
@@ -74,32 +70,34 @@ impl EngineController {
     /// Start a search with the given parameters.
     ///
     /// The `on_complete` callback is called when the search finishes with the result.
-    #[allow(clippy::needless_pass_by_value)] // Params is small and intentionally consumed
     pub fn start_search<F>(&mut self, params: SearchParams, on_complete: F)
     where
         F: FnOnce(SearchResult) + Send + 'static,
     {
+        self.start_search_at(params, Instant::now(), on_complete);
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // Params is small and intentionally consumed
+    pub(crate) fn start_search_at<F>(
+        &mut self,
+        params: SearchParams,
+        start: Instant,
+        on_complete: F,
+    ) where
+        F: FnOnce(SearchResult) + Send + 'static,
+    {
         self.stop_search();
 
-        let node_limit = {
-            let mut guard = self.search_state.lock();
-            guard.prepare_search();
-            guard.stats.max_nodes
-        };
+        let node_limit = self.search_state.lock().stats.max_nodes;
 
         let stop = Arc::new(AtomicBool::new(false));
         let publish = Arc::new(AtomicBool::new(true));
-        let start = Instant::now();
         let (soft_deadline, hard_deadline) = Self::build_deadlines(&params, start);
 
         let clock = Arc::new(SearchClock::new(start, soft_deadline, hard_deadline));
         let pondering = Arc::new(AtomicBool::new(params.ponder));
 
-        let timer_handle = if Self::should_spawn_hard_stop_timer(&params) {
-            spawn_stop_timer(hard_deadline, Arc::clone(&stop))
-        } else {
-            None
-        };
+        let timer_handle = spawn_stop_timer(hard_deadline.or(soft_deadline), Arc::clone(&stop));
 
         let mut search_board = self.board.clone();
         let search_state = Arc::clone(&self.search_state);
@@ -121,6 +119,7 @@ impl EngineController {
             .stack_size(SEARCH_THREAD_STACK_SIZE)
             .spawn(move || {
                 let mut state = search_state.lock();
+                state.prepare_search();
                 let result = if use_smp {
                     let smp_config = SmpConfig {
                         num_threads,
@@ -193,6 +192,7 @@ mod tests {
     fn build_deadlines_uses_soft_time_and_hard_margin_for_timed_search() {
         let start = Instant::now();
         let params = SearchParams {
+            depth: Some(8),
             soft_time_ms: 100,
             hard_time_ms: 250,
             ..SearchParams::default()
@@ -240,15 +240,64 @@ mod tests {
     }
 
     #[test]
-    fn fixed_depth_timed_search_uses_hard_stop_watchdog() {
-        let params = SearchParams {
-            depth: Some(8),
-            soft_time_ms: 50,
-            hard_time_ms: 100,
-            ..SearchParams::default()
-        };
+    fn soft_only_watchdog_signals_stop_during_an_iteration_callback() {
+        let mut controller = EngineController::new(1);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        controller.set_info_callback(Some(Arc::new(move |_| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3));
+        })));
+        controller.start_search(
+            SearchParams {
+                depth: Some(1),
+                soft_time_ms: 300,
+                ..SearchParams::default()
+            },
+            |_| {},
+        );
 
-        assert!(EngineController::should_spawn_hard_stop_timer(&params));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stop = &controller.current_job.as_ref().unwrap().stop;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = stop.load(Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+        controller.stop_search();
+        assert!(stopped, "the watchdog must enforce a soft-only deadline");
+    }
+
+    #[test]
+    fn expired_command_budget_returns_a_legal_fallback_without_searching() {
+        let mut controller = EngineController::new(1);
+        let state = Arc::clone(controller.search_state());
+        let (sender, receiver) = mpsc::channel();
+        controller.start_search_at(
+            SearchParams {
+                soft_time_ms: 5,
+                hard_time_ms: 10,
+                ..SearchParams::default()
+            },
+            Instant::now()
+                .checked_sub(Duration::from_millis(100))
+                .expect("100 ms before the current instant must be representable"),
+            move |result| {
+                sender
+                    .send((result.best_move, state.lock().stats.nodes))
+                    .unwrap();
+            },
+        );
+
+        let (best_move, nodes) = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(nodes, 0);
+        let best_move = best_move.expect("expired search must return a legal move");
+        assert!(controller.board_mut().is_legal_move(best_move));
     }
 
     #[test]

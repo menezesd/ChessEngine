@@ -5,7 +5,7 @@ mod apply;
 mod output;
 mod parse;
 
-use output::{print_check, print_spin, print_string};
+use output::{write_check, write_spin, write_string};
 
 pub use parse::parse_setoption;
 pub(in crate::uci) use parse::parse_setoption_line;
@@ -81,89 +81,106 @@ impl UciOptions {
         }
     }
 
+    const ID: &str = "id name chess_engine\nid author Dean Menezes\n";
+
     pub fn print(&self, state: &SearchState) {
-        Self::print_id();
-
-        self.print_engine_options();
-        self.print_nnue_options(state);
-        Self::print_search_options(state.params());
-
-        println!("uciok");
+        print!("{}", self.advertisement(state));
     }
 
-    /// Print id and engine-level options without reading `SearchState`.
-    ///
-    /// Fallback for a `uci` command that arrives while a running search
-    /// holds the state lock: the handshake must still complete with `uciok`.
     pub fn print_basic(&self) {
-        Self::print_id();
-        self.print_engine_options();
-        println!("uciok");
+        let mut output = Self::ID.to_owned();
+        self.write_engine_options(&mut output);
+        output.push_str("uciok\n");
+        print!("{output}");
     }
 
-    fn print_id() {
-        println!("id name chess_engine");
-        println!("id author Dean Menezes");
+    pub(super) fn advertisement(&self, state: &SearchState) -> String {
+        let mut output = Self::ID.to_owned();
+        self.write_engine_options(&mut output);
+        self.write_nnue_options(&mut output, state);
+        Self::write_search_options(&mut output, state.params());
+        output.push_str("uciok\n");
+        output
     }
 
-    fn print_engine_options(&self) {
-        print_spin("Hash", self.hash_mb, HASH_MIN_MB, HASH_MAX_MB);
-        print_spin("Threads", self.threads, THREADS_MIN, THREADS_MAX);
-        print_spin(
+    fn write_engine_options(&self, output: &mut String) {
+        write_spin(output, "Hash", self.hash_mb, HASH_MIN_MB, HASH_MAX_MB);
+        write_spin(output, "Threads", self.threads, THREADS_MIN, THREADS_MAX);
+        write_spin(
+            output,
             "Move Overhead",
             self.move_overhead_ms,
             MOVE_OVERHEAD_MIN_MS,
             MOVE_OVERHEAD_MAX_MS,
         );
-        print_spin(
+        write_spin(
+            output,
             "Soft Time Percent",
             self.soft_time_percent,
             SOFT_TIME_PERCENT_MIN,
             SOFT_TIME_PERCENT_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "Hard Time Percent",
             self.hard_time_percent,
             HARD_TIME_PERCENT_MIN,
             HARD_TIME_PERCENT_MAX,
         );
-        print_spin("Max Nodes", self.default_max_nodes, MAX_NODES_MIN, u64::MAX);
-        print_spin("MultiPV", self.multi_pv, MULTIPV_MIN, MULTIPV_MAX);
-        print_check("Ponder", self.ponder);
+        write_spin(
+            output,
+            "Max Nodes",
+            self.default_max_nodes,
+            MAX_NODES_MIN,
+            u64::MAX,
+        );
+        write_spin(output, "MultiPV", self.multi_pv, MULTIPV_MIN, MULTIPV_MAX);
+        write_check(output, "Ponder", self.ponder);
+        #[cfg(feature = "full_endgames")]
+        write_check(output, "UseFullEndgames", true);
         #[cfg(feature = "syzygy")]
-        print_string("SyzygyPath", &self.syzygy_path);
+        write_string(output, "SyzygyPath", &self.syzygy_path);
     }
 
-    fn print_nnue_options(&self, state: &SearchState) {
-        print_check("UseNNUE", self.use_nnue);
-        print_string("EvalFile", &self.eval_file);
-        print_string("StaticEvalFile", &self.static_eval_file);
-        print_spin(
+    fn write_nnue_options(&self, output: &mut String, state: &SearchState) {
+        write_check(output, "UseNNUE", self.use_nnue);
+        write_string(output, "EvalFile", &self.eval_file);
+        write_string(output, "StaticEvalFile", &self.static_eval_file);
+        write_spin(
+            output,
             "NnueEvalScale",
             state.nnue_eval_scale,
             NNUE_SCALE_MIN,
             NNUE_SCALE_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "NnueHceBlend",
             state.nnue_hce_blend,
             NNUE_BLEND_MIN,
             NNUE_BLEND_MAX,
         );
-        print_check("NnuePureStaticEval", state.static_eval_options.nnue_pure);
-        print_check("UseFullHCE", state.hce_options.use_full);
-        print_check("UseTunedHCE", state.hce_options.use_tuned);
-        print_check(
+        write_check(
+            output,
+            "NnuePureStaticEval",
+            state.static_eval_options.nnue_pure,
+        );
+        write_check(output, "UseFullHCE", state.hce_options.use_full);
+        write_check(output, "UseTunedHCE", state.hce_options.use_tuned);
+        write_check(
+            output,
             "UseFullHCEStaticEval",
             state.static_eval_options.use_full_hce,
         );
-        print_spin(
+        write_spin(
+            output,
             "NnueStaticEvalScale",
             state.nnue_static_eval_scale,
             NNUE_SCALE_MIN,
             NNUE_SCALE_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "NnueStaticBlend",
             state.nnue_static_blend,
             NNUE_BLEND_MIN,
@@ -171,32 +188,37 @@ impl UciOptions {
         );
     }
 
-    fn print_search_options(params: &SearchParams) {
-        print_spin(
+    fn write_search_options(output: &mut String, params: &SearchParams) {
+        write_spin(
+            output,
             "RFPMargin",
             params.rfp_margin,
             RFP_MARGIN_MIN,
             RFP_MARGIN_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "NullMoveReduction",
             params.null_reduction,
             NULL_REDUCTION_MIN,
             NULL_REDUCTION_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "FutilityMargin",
             params.futility_margin,
             FUTILITY_MARGIN_MIN,
             FUTILITY_MARGIN_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "IIRMinDepth",
             params.iir_min_depth,
             IIR_MIN_DEPTH_MIN,
             IIR_MIN_DEPTH_MAX,
         );
-        print_spin(
+        write_spin(
+            output,
             "LMRMinDepth",
             params.lmr_min_depth,
             LMR_MIN_DEPTH_MIN,
@@ -250,6 +272,32 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn changing_search_options_discards_previously_searched_scores() {
+        use crate::board::{Board, Color};
+        use crate::tt::BoundType;
+
+        let mut options = UciOptions::new(1);
+        let mut state = SearchState::new(1);
+        let board = Board::new();
+        options.apply_setoption("RFPMargin", Some("185"), &mut state);
+        state
+            .tables
+            .tt
+            .store(board.hash(), 10, 1234, BoundType::Exact, None, 0);
+        state
+            .tables
+            .correction_history
+            .update(123, Color::White, 0, 400, 8);
+
+        options.apply_setoption("RFPMargin", Some("185"), &mut state);
+        assert!(state.tables.tt.probe(board.hash()).is_some());
+        options.apply_setoption("RFPMargin", Some("187"), &mut state);
+        assert_eq!(state.params().rfp_margin, 187);
+        assert!(state.tables.tt.probe(board.hash()).is_none());
+        assert_eq!(state.tables.correction_history.get(123, Color::White), 0);
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! - Skewer threats (slider alignment through valuable pieces)
 //! - Discovery potential (pieces that can discover attacks)
 
-use crate::board::attack_tables::{slider_attacks, KNIGHT_ATTACKS};
+use crate::board::attack_tables::{
+    diagonal_rays, slider_attacks, squares_between, straight_rays, KNIGHT_ATTACKS,
+};
 use crate::board::state::Board;
 use crate::board::types::{Bitboard, Color, Piece};
 
@@ -149,98 +151,25 @@ impl Board {
         opponent: Color,
         to_king: bool,
     ) -> i32 {
-        let slider_file = slider_sq % 8;
-        let slider_rank = slider_sq / 8;
-        let target_file = target_sq % 8;
-        let target_rank = target_sq / 8;
-        let file_delta = slider_file.abs_diff(target_file);
-        let rank_delta = slider_rank.abs_diff(target_rank);
-
-        let aligned = if diagonal {
-            file_delta == rank_delta && file_delta > 0
+        let ray = if diagonal {
+            diagonal_rays(slider_sq)
         } else {
-            (file_delta == 0) != (rank_delta == 0)
+            straight_rays(slider_sq)
         };
-        if !aligned {
+        if ray & (1u64 << target_sq) == 0 {
             return 0;
         }
 
-        let attacks = slider_attacks(slider_sq, self.all_occupied.0, diagonal);
-
-        // Check if slider attacks the target
-        if (attacks & (1u64 << target_sq)) != 0 {
-            return 0; // Direct attack, not a pin
-        }
-
-        // Check if there's exactly one piece between slider and target
-        let between_mask = Self::between_mask(slider_sq, target_sq);
-        if between_mask == 0 {
-            return 0;
-        }
-
-        let blockers = self.all_occupied.0 & between_mask;
-        if blockers.is_power_of_two() {
-            // Exactly one blocker - check if it's an enemy piece
-            if (self.occupied_by(opponent).0 & blockers) != 0 {
-                return if to_king {
-                    PIN_TO_KING_MG
-                } else {
-                    PIN_TO_QUEEN_MG
-                };
+        let blockers = self.all_occupied.0 & squares_between(slider_sq, target_sq);
+        if blockers.is_power_of_two() && self.occupied_by(opponent).0 & blockers != 0 {
+            if to_king {
+                PIN_TO_KING_MG
+            } else {
+                PIN_TO_QUEEN_MG
             }
+        } else {
+            0
         }
-
-        0
-    }
-
-    /// Get the squares between two squares on a line.
-    fn between_mask(sq1: usize, sq2: usize) -> u64 {
-        let Some((file_diff, rank_diff)) = Self::line_step(sq1, sq2) else {
-            return 0;
-        };
-
-        let file1 = sq1 % 8;
-        let rank1 = sq1 / 8;
-        let file2 = sq2 % 8;
-        let rank2 = sq2 / 8;
-
-        let mut mask = 0u64;
-        let mut f = file1 as i32 + file_diff;
-        let mut r = rank1 as i32 + rank_diff;
-
-        while f != file2 as i32 || r != rank2 as i32 {
-            if !(0..=7).contains(&f) || !(0..=7).contains(&r) {
-                break;
-            }
-            mask |= 1u64 << (r * 8 + f);
-            f += file_diff;
-            r += rank_diff;
-        }
-
-        mask
-    }
-
-    fn line_step(sq1: usize, sq2: usize) -> Option<(i32, i32)> {
-        let file1 = sq1 % 8;
-        let rank1 = sq1 / 8;
-        let file2 = sq2 % 8;
-        let rank2 = sq2 / 8;
-
-        let file_delta = file2 as i32 - file1 as i32;
-        let rank_delta = rank2 as i32 - rank1 as i32;
-
-        if file_delta == 0 && rank_delta == 0 {
-            return None;
-        }
-
-        let same_file = file_delta == 0;
-        let same_rank = rank_delta == 0;
-        let same_diagonal = file_delta.abs() == rank_delta.abs();
-        if !(same_file || same_rank || same_diagonal) {
-            return None;
-        }
-
-        Some((file_delta.signum(), rank_delta.signum()))
     }
 
     /// Evaluate skewer threats.
@@ -304,24 +233,16 @@ impl Board {
             return false;
         }
 
-        let Some((file_step, rank_step)) = Self::line_step(slider_sq, front_sq) else {
-            return false;
-        };
-
-        let slider_file = slider_sq % 8;
-        let slider_rank = slider_sq / 8;
-        let front_file = front_sq % 8;
-        let front_rank = front_sq / 8;
-        let is_diagonal = slider_file.abs_diff(front_file) == slider_rank.abs_diff(front_rank);
-        if is_diagonal != diagonal {
-            return false;
-        }
+        let front_file = (front_sq % 8) as i32;
+        let front_rank = (front_sq / 8) as i32;
+        let file_step = (front_file - (slider_sq % 8) as i32).signum();
+        let rank_step = (front_rank - (slider_sq / 8) as i32).signum();
 
         // A skewer target must be the first occupied square beyond the front
         // piece on the same ray. Looking at all x-ray attacks incorrectly
         // counts valuable pieces on unrelated rays.
-        let mut file = front_file as i32 + file_step;
-        let mut rank = front_rank as i32 + rank_step;
+        let mut file = front_file + file_step;
+        let mut rank = front_rank + rank_step;
         while (0..8).contains(&file) && (0..8).contains(&rank) {
             let sq = (rank * 8 + file) as usize;
             if self.all_occupied.0 & (1u64 << sq) != 0 {
@@ -352,7 +273,7 @@ impl Board {
             let x_ray = slider_attacks(bishop_sq.index(), 0, true); // Empty board
             if (x_ray & (1u64 << enemy_king_sq)) != 0 {
                 // Our bishop could attack king if blockers moved
-                let between = Self::between_mask(bishop_sq.index(), enemy_king_sq);
+                let between = squares_between(bishop_sq.index(), enemy_king_sq);
                 let blockers = self.all_occupied.0 & between;
                 if blockers.is_power_of_two() && (our_occupied & blockers) != 0 {
                     // One of our pieces can discover an attack
@@ -364,7 +285,7 @@ impl Board {
         for rook_sq in self.pieces_of(color, Piece::Rook).iter() {
             let x_ray = slider_attacks(rook_sq.index(), 0, false);
             if (x_ray & (1u64 << enemy_king_sq)) != 0 {
-                let between = Self::between_mask(rook_sq.index(), enemy_king_sq);
+                let between = squares_between(rook_sq.index(), enemy_king_sq);
                 let blockers = self.all_occupied.0 & between;
                 if blockers.is_power_of_two() && (our_occupied & blockers) != 0 {
                     bonus += DISCOVERY_POTENTIAL_MG;

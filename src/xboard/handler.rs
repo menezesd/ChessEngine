@@ -156,6 +156,7 @@ impl XBoardHandler {
         });
         match position {
             Ok(board) => {
+                self.stop_searches();
                 self.board = board;
                 self.move_history.clear();
                 None
@@ -191,8 +192,11 @@ impl XBoardHandler {
 
         match mv {
             Ok(mv) => {
+                self.stop_thinking();
+                self.stop_analyze();
                 let info = self.board.make_move(mv);
                 self.move_history.push((mv, info));
+                self.accept_ponder(mv);
                 None
             }
             Err(_) => Some(format_illegal_move(mv_str)),

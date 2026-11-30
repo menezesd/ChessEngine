@@ -42,6 +42,8 @@ pub struct SearchTables {
     pub capture_history: CaptureHistory,
     /// Per-thread correction history table
     pub correction_history: CorrectionHistory,
+    /// Follow-up history: continuation history keyed by our previous move.
+    pub follow_history: ContinuationHistory,
 }
 
 impl SearchTables {
@@ -78,6 +80,7 @@ impl SearchTables {
             countermove_history: CountermoveHistory::new(),
             capture_history: CaptureHistory::new(),
             correction_history: CorrectionHistory::new(),
+            follow_history: ContinuationHistory::new(),
         }
     }
 
@@ -146,13 +149,13 @@ impl SearchTables {
 
     /// Get history score for a move
     #[must_use]
-    pub fn history_score(&self, mv: &Move) -> i32 {
-        self.history.score(mv)
+    pub fn history_score(&self, mv: &Move, side: crate::board::Color) -> i32 {
+        self.history.score(mv, side)
     }
 
     /// Update history on beta cutoff with gravity
-    pub fn update_history(&mut self, mv: &Move, depth: u32) {
-        self.history.update(mv, depth);
+    pub fn update_history(&mut self, mv: &Move, side: crate::board::Color, depth: u32) {
+        self.history.update(mv, side, depth);
     }
 
     /// Reset history table

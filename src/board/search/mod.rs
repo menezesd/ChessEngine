@@ -43,10 +43,11 @@ fn extract_ponder_move(
     board: &mut Board,
     tt: &crate::tt::TranspositionTable,
     best_move: Move,
+    full_tables: bool,
 ) -> Option<Move> {
     let info = board.make_move(best_move);
 
-    let ponder = endgame::best_reply(board).or_else(|| {
+    let ponder = endgame::best_reply(board, full_tables).or_else(|| {
         tt.probe(board.hash)
             .and_then(|entry| entry.best_move())
             .filter(|mv| board.is_legal_move(*mv))
@@ -63,9 +64,16 @@ fn extract_ponder_move(
 /// all the `find_best_move_*` variants into a single function.
 ///
 /// # Example
-/// ```ignore
-/// let config = SearchConfig::depth(10).with_ponder(true);
-/// let result = search(board, state, config, &stop);
+/// ```
+/// use chess_engine::board::{search, Board, SearchConfig, SearchState};
+/// use std::sync::atomic::AtomicBool;
+///
+/// let mut board = Board::new();
+/// let mut state = SearchState::new(1);
+/// let stop = AtomicBool::new(false);
+/// let config = SearchConfig::depth(3).with_ponder(true);
+/// let result = search(&mut board, &mut state, config, &stop);
+/// assert!(result.best_move.is_some());
 /// ```
 #[allow(clippy::needless_pass_by_value)] // Config is intentionally consumed
 pub fn search(
@@ -77,7 +85,9 @@ pub fn search(
     state.generation = state.generation.wrapping_add(1);
     let best_move = simple::simple_search_multipv(board, state, &config, stop, 0);
     let ponder_move = if config.extract_ponder {
-        best_move.and_then(|mv| extract_ponder_move(board, &state.tables.tt, mv))
+        best_move.and_then(|mv| {
+            extract_ponder_move(board, &state.tables.tt, mv, state.use_full_endgames)
+        })
     } else {
         None
     };
