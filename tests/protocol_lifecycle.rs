@@ -751,7 +751,10 @@ fn xboard_move_now_and_ping_work_during_search() {
     engine.send("go\nping 2\nhint\n?\nping 3\n");
     let lines = engine.until("pong 3");
     assert_one_legal_xboard_move(&lines, &mut Board::new());
-    let move_index = lines.iter().position(|line| line.starts_with("move ")).unwrap();
+    let move_index = lines
+        .iter()
+        .position(|line| line.starts_with("move "))
+        .unwrap();
     assert_eq!(&lines[move_index + 1..], ["pong 2", "pong 3"]);
 
     engine.send("ping 4\n");
@@ -977,9 +980,7 @@ fn uci_infinite_waits_for_stop_even_when_root_is_resolved() {
 #[test]
 fn uci_infinite_holds_a_confirmed_mate_until_stop() {
     let mut engine = Engine::spawn("--uci");
-    engine.send(
-        "uci\nsetoption name Hash value 1\nsetoption name Threads value 1\nisready\n",
-    );
+    engine.send("uci\nsetoption name Hash value 1\nsetoption name Threads value 1\nisready\n");
     engine.until("readyok");
     engine.send("position fen 8/8/8/3K4/8/4kp1R/7Q/8 w - - 0 1\ngo infinite\n");
     engine.until_matching(

@@ -87,8 +87,8 @@ impl Position {
             self.pieces.swap(0, 1);
             self.turn = 0;
             if pawns != 0 {
-                self.kings = self.kings.map(|square| square ^ 56);
-                self.pieces = self.pieces.map(|square| square ^ 56);
+                self.kings = self.kings.map(|square| square ^ 0x38);
+                self.pieces = self.pieces.map(|square| square ^ 0x38);
             }
         }
         let identical = !material.split && material.pieces[0] == material.pieces[1];
@@ -131,8 +131,8 @@ impl Position {
         if self.turn == 1 {
             self.pieces.swap(0, 1);
             self.kings.swap(0, 1);
-            self.pieces = self.pieces.map(|square| square ^ 56);
-            self.kings = self.kings.map(|square| square ^ 56);
+            self.pieces = self.pieces.map(|square| square ^ 0x38);
+            self.kings = self.kings.map(|square| square ^ 0x38);
         }
         let [a, b] = self.pieces;
         if a / 8 != 3 || b / 8 != 3 || a.abs_diff(b) != 1 {

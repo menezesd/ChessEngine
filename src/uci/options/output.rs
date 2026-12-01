@@ -7,8 +7,11 @@ pub(super) fn write_spin(
     min: impl Display,
     max: impl Display,
 ) {
-    writeln!(output, "option name {name} type spin default {default} min {min} max {max}")
-        .expect("writing to a String cannot fail");
+    writeln!(
+        output,
+        "option name {name} type spin default {default} min {min} max {max}"
+    )
+    .expect("writing to a String cannot fail");
 }
 
 pub(super) fn write_check(output: &mut String, name: &str, default: bool) {

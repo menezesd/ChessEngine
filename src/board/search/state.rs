@@ -236,7 +236,6 @@ impl SearchState {
 
     #[inline]
     fn evaluate_blend(
-        &self,
         network: Option<&NnueNetwork>,
         scale: i32,
         blend: i32,
@@ -274,7 +273,7 @@ impl SearchState {
         hce: impl FnOnce() -> i32,
         nnue_score: impl FnOnce(&NnueNetwork) -> i32,
     ) -> i32 {
-        self.evaluate_blend(
+        Self::evaluate_blend(
             self.active_main_nnue(),
             self.nnue_eval_scale,
             self.nnue_hce_blend,
@@ -293,7 +292,7 @@ impl SearchState {
         if self.uses_main_evaluator_for_pruning() {
             self.evaluate_main(board, main_nnue_score)
         } else {
-            self.evaluate_blend(
+            Self::evaluate_blend(
                 self.active_static_nnue(),
                 self.nnue_static_eval_scale,
                 self.nnue_static_blend,

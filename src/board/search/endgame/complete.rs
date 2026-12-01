@@ -146,7 +146,7 @@ impl<'a> Attacks<'a> {
                 zeroing: capture || pawn.is_some(),
                 double,
             };
-            if let Some(slot) = pawn.filter(|_| target < 8 || target >= 56) {
+            if let Some(slot) = pawn.filter(|_| !(8..56).contains(&target)) {
                 for piece in Kind::ALL.into_iter().skip(1) {
                     mv.material.pieces[slot] = piece;
                     if visit(mv) {

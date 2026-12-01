@@ -24,7 +24,8 @@ impl<const WIDTH: usize> HistoryRows<WIDTH> {
     }
 
     fn score(&self, row: usize, column: usize) -> i32 {
-        self.active_row(row).map_or(0, |entries| i32::from(entries[column]))
+        self.active_row(row)
+            .map_or(0, |entries| i32::from(entries[column]))
     }
 
     fn active_row(&self, row: usize) -> Option<&[i16; WIDTH]> {
@@ -144,7 +145,8 @@ impl ContinuationHistory {
         prev_piece: Piece,
         prev_to: usize,
     ) -> Option<&[i16; HISTORY_INNER_SIZE]> {
-        self.rows.active_row(piece_square_index(prev_piece, prev_to))
+        self.rows
+            .active_row(piece_square_index(prev_piece, prev_to))
     }
 
     /// Update continuation history on beta cutoff

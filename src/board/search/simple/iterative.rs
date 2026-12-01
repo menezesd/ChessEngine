@@ -383,6 +383,7 @@ impl SimpleSearchContext<'_> {
     }
 
     /// Complete all requested variations at a depth before publishing them.
+    #[allow(clippy::too_many_lines)]
     fn iterative_deepening(
         &mut self,
         first_depth: u32,
@@ -756,6 +757,7 @@ fn resolve_endgame_root(
 }
 
 /// Run the main search algorithm with `MultiPV` support
+#[allow(clippy::too_many_lines)]
 pub fn simple_search_multipv(
     board: &mut Board,
     state: &mut SearchState,

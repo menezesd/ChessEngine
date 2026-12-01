@@ -253,7 +253,7 @@ fn uci_interrupted_iteration_can_return_a_verified_root_move() {
     uci.write(
         "setoption name Hash value 16\n\
          position fen 2r2rk1/1p3p1p/p3b1pP/8/3RQ3/qP3P2/P1P3P1/1K3B1R b - - 0 1\n\
-         go nodes 1000\n",
+         go nodes 900\n",
     );
     let (output, bestmove) = uci.read_until_bestmove();
     uci.send_quit_and_wait();

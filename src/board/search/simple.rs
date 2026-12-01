@@ -424,8 +424,7 @@ impl SimpleSearchContext<'_> {
                 .piece_at(m.from())
                 .expect("legal move has a mover");
             // A quiet non-pawn move can keep the fifty-move draw reachable.
-            let preserves_draw_clock =
-                draw_in_range && is_quiet && moving_piece != Piece::Pawn;
+            let preserves_draw_clock = draw_in_range && is_quiet && moving_piece != Piece::Pawn;
 
             // Screen cheap candidates before making them. Verify the
             // exchange on the resulting board, where pins and defenders
@@ -450,9 +449,7 @@ impl SimpleSearchContext<'_> {
             // Check if move gives check
             let gives_check = self.board.is_in_check(self.board.side_to_move());
 
-            if suspect_quiet
-                && !gives_check
-                && self.board.can_win_exchange_on(m.to(), moving_piece)
+            if suspect_quiet && !gives_check && self.board.can_win_exchange_on(m.to(), moving_piece)
             {
                 self.board.unmake_move(m, info);
                 continue;
@@ -975,10 +972,16 @@ impl SimpleSearchContext<'_> {
         };
 
         let continuation = prev_piece.and_then(|piece| {
-            self.state.tables.continuation_history.active_row(piece, prev_to)
+            self.state
+                .tables
+                .continuation_history
+                .active_row(piece, prev_to)
         });
         let replies = prev_piece.and_then(|piece| {
-            self.state.tables.countermove_history.active_row(piece, prev_to)
+            self.state
+                .tables
+                .countermove_history
+                .active_row(piece, prev_to)
         });
 
         // Follow-up history: our move two plies ago.
@@ -1021,7 +1024,8 @@ impl SimpleSearchContext<'_> {
                 }
                 if let Some(row) = replies {
                     if let Some((_, piece)) = self.board.piece_at(m.from()) {
-                        score += super::tables::CountermoveHistory::score_from_row(row, piece, *m) / 2;
+                        score +=
+                            super::tables::CountermoveHistory::score_from_row(row, piece, *m) / 2;
                     }
                 }
                 score
