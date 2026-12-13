@@ -128,7 +128,7 @@ impl SearchState {
         let state = {
             let mut state = state;
             state.tables.nnue = Some(NnueNetwork::shared_embedded());
-            state.nnue_hce_blend = 40;
+            state.nnue_hce_blend = 70;
             state.hce_options.use_full = false;
             state.static_eval_options.nnue_pure = true;
             state

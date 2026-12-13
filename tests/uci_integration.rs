@@ -445,7 +445,7 @@ fn uci_uses_the_embedded_blend_for_static_evaluation_by_default() {
     let fen = "r1bqk2r/ppp2ppp/2np1n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQ1RK1 w kq - 2 7";
     let board = Board::from_fen(fen);
     let network = chess_engine::board::nnue::NnueNetwork::from_embedded();
-    let expected = (60 * board.evaluate_simple() + 40 * board.evaluate_nnue(&network)) / 100;
+    let expected = (30 * board.evaluate_simple() + 70 * board.evaluate_nnue(&network)) / 100;
 
     let mut uci = UciHarness::spawn();
     uci.write(&format!("uci\nposition fen {fen}\neval\n"));
@@ -453,7 +453,7 @@ fn uci_uses_the_embedded_blend_for_static_evaluation_by_default() {
     uci.send_quit_and_wait();
 
     assert!(output.contains("option name UseNNUE type check default true"));
-    assert!(output.contains("option name NnueHceBlend type spin default 40"));
+    assert!(output.contains("option name NnueHceBlend type spin default 70"));
     assert!(line
         .expect("missing eval output")
         .trim_end()
