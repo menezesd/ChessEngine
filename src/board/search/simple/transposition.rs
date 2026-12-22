@@ -98,6 +98,25 @@ impl SimpleSearchContext<'_> {
         );
     }
 
+    /// Store a quiescence result as a depth-zero entry.
+    pub(super) fn store_quiescence(
+        &self,
+        score: i32,
+        bound: BoundType,
+        best_move: Option<Move>,
+        ply: usize,
+    ) {
+        self.state.tables.tt.store_with_halfmove_clock(
+            self.board.hash,
+            0,
+            score_to_tt(score, ply),
+            bound,
+            best_move,
+            self.state.generation,
+            self.board.halfmove_clock(),
+        );
+    }
+
     pub(super) fn probe_tt(
         &self,
         depth: u32,

@@ -1,7 +1,8 @@
 //! Search evaluation and incremental NNUE accumulators.
 
 use super::SimpleSearchContext;
-use crate::board::nnue::network::{feature_index, CompactAccumulator};
+use crate::board::nnue::bucketed::BucketedStack;
+use crate::board::nnue::network::feature_index;
 use crate::board::nnue::{NnueAccumulator, NnueNetwork};
 use crate::board::search::state::AccumulatorStorage;
 use crate::board::{Board, Color, Move, Piece, SearchState, MAX_PLY};
@@ -25,32 +26,31 @@ impl AccumulatorStack {
         slots: usize,
         network: Option<&NnueNetwork>,
     ) -> Self {
-        let compact = slots > 0 && {
-            #[cfg(feature = "embedded_nnue")]
-            {
-                network.is_some_and(NnueNetwork::supports_compact_accumulator)
-            }
-            #[cfg(not(feature = "embedded_nnue"))]
-            {
-                false
-            }
-        };
-        let storage = match (storage, compact) {
-            (AccumulatorStorage::Wide(entries), false) if entries.len() == slots => {
-                AccumulatorStorage::Wide(entries)
-            }
-            (AccumulatorStorage::Compact(entries), true) if entries.len() == slots => {
-                AccumulatorStorage::Compact(entries)
-            }
-            (_, false) => AccumulatorStorage::Wide(vec![NnueAccumulator::default(); slots].into()),
-            (_, true) => AccumulatorStorage::Compact(
-                vec![CompactAccumulator::from_wide(&NnueAccumulator::default()); slots].into(),
-            ),
+        if let Some(network) = network
+            .and_then(|n| n.bucketed.as_deref())
+            .filter(|_| slots > 0)
+        {
+            let stack = match storage {
+                AccumulatorStorage::Bucketed(mut stack)
+                    if stack.len() == slots && stack.matches(network) =>
+                {
+                    stack.reset_cache(network);
+                    stack
+                }
+                _ => BucketedStack::new(network, slots),
+            };
+            return Self {
+                storage: AccumulatorStorage::Bucketed(stack),
+                output_fits_i32: true,
+            };
+        }
+        let entries = match storage {
+            AccumulatorStorage::Wide(entries) if entries.len() == slots => entries,
+            _ => vec![NnueAccumulator::default(); slots].into(),
         };
         Self {
-            storage,
-            output_fits_i32: compact
-                || (slots > 0 && network.is_some_and(NnueNetwork::output_fits_i32)),
+            storage: AccumulatorStorage::Wide(entries),
+            output_fits_i32: slots > 0 && network.is_some_and(NnueNetwork::output_fits_i32),
         }
     }
 
@@ -58,22 +58,22 @@ impl AccumulatorStack {
     pub(super) fn at(&self, ply: usize) -> &NnueAccumulator {
         match &self.storage {
             AccumulatorStorage::Wide(entries) => &entries[ply],
-            AccumulatorStorage::Compact(_) => unreachable!("test context uses wide storage"),
+            AccumulatorStorage::Bucketed(_) => unreachable!("test context uses wide storage"),
         }
     }
 
     fn refresh(&mut self, board: &Board, ply: usize, network: Option<&NnueNetwork>) {
         if let Some(network) = network {
             match &mut self.storage {
+                AccumulatorStorage::Bucketed(stack) => {
+                    if let Some(network) = network.bucketed.as_deref().filter(|_| ply < stack.len())
+                    {
+                        stack.start(network, ply, &board.pieces);
+                    }
+                }
                 AccumulatorStorage::Wide(entries) => {
                     if let Some(accumulator) = entries.get_mut(ply) {
                         *accumulator = board.nnue_accumulator(network);
-                    }
-                }
-                AccumulatorStorage::Compact(entries) => {
-                    if let Some(accumulator) = entries.get_mut(ply) {
-                        *accumulator =
-                            CompactAccumulator::from_wide(&board.nnue_accumulator(network));
                     }
                 }
             }
@@ -81,14 +81,13 @@ impl AccumulatorStack {
     }
 
     fn copy_to_child(&mut self, ply: usize) {
-        fn copy<T: Clone>(entries: &mut [T], ply: usize) {
-            if ply + 1 < entries.len() {
-                entries[ply + 1] = entries[ply].clone();
-            }
-        }
         match &mut self.storage {
-            AccumulatorStorage::Wide(entries) => copy(entries, ply),
-            AccumulatorStorage::Compact(entries) => copy(entries, ply),
+            AccumulatorStorage::Wide(entries) => {
+                if ply + 1 < entries.len() {
+                    entries[ply + 1] = entries[ply].clone();
+                }
+            }
+            AccumulatorStorage::Bucketed(stack) => stack.pass(ply),
         }
     }
 }
@@ -124,15 +123,16 @@ fn accumulator_slots(state: &SearchState) -> (usize, usize) {
 impl SimpleSearchContext<'_> {
     /// Evaluate the position from the side-to-move perspective.
     #[inline]
-    pub(super) fn evaluate_main(&self, ply: usize) -> i32 {
+    pub(super) fn evaluate_main(&mut self, ply: usize) -> i32 {
+        let stack = &mut self.acc_stack;
         self.state.evaluate_main(self.board, |network| {
-            self.evaluate_accumulator(&self.acc_stack, ply, network)
+            Self::evaluate_accumulator(self.board, stack, ply, network)
         })
     }
 
     /// Evaluation for pruning and quiescence.
     #[inline]
-    pub(super) fn evaluate_static(&self, ply: usize) -> i32 {
+    pub(super) fn evaluate_static(&mut self, ply: usize) -> i32 {
         if self.state.trace
             && ply <= STATIC_TRACE_MAX_PLY
             && self.nodes.trailing_zeros() >= STATIC_TRACE_NODE_INTERVAL_LOG2
@@ -140,10 +140,11 @@ impl SimpleSearchContext<'_> {
             println!("info string staticevalfen {}", self.board.to_fen());
         }
 
+        let (main, fixed) = (&mut self.acc_stack, &mut self.static_acc_stack);
         self.state.evaluate_for_pruning(
             self.board,
-            |network| self.evaluate_accumulator(&self.acc_stack, ply, network),
-            |network| self.evaluate_accumulator(&self.static_acc_stack, ply, network),
+            |network| Self::evaluate_accumulator(self.board, main, ply, network),
+            |network| Self::evaluate_accumulator(self.board, fixed, ply, network),
         )
     }
 
@@ -205,11 +206,27 @@ impl SimpleSearchContext<'_> {
         moving_color: Color,
         captured: Option<(Color, Piece)>,
     ) {
-        let len = match stack {
-            AccumulatorStorage::Wide(entries) => entries.len(),
-            AccumulatorStorage::Compact(entries) => entries.len(),
+        let entries = match stack {
+            AccumulatorStorage::Bucketed(stack) => {
+                if let Some(network) = network.bucketed.as_deref() {
+                    stack.record(
+                        network,
+                        ply,
+                        moving_color,
+                        (moving_piece, m.from().index()),
+                        (m.promotion().unwrap_or(moving_piece), m.to().index()),
+                        captured.map(|(color, piece)| (color, piece, m.capture_square().index())),
+                        m.is_castling().then(|| {
+                            let (from, to) = m.castling_rook_squares();
+                            (from.index(), to.index())
+                        }),
+                    );
+                }
+                return;
+            }
+            AccumulatorStorage::Wide(entries) => entries,
         };
-        if ply + 1 >= len {
+        if ply + 1 >= entries.len() {
             return;
         }
 
@@ -235,50 +252,44 @@ impl SimpleSearchContext<'_> {
                 feat(Piece::Rook, moving_color, to.index()),
             )
         });
-        match stack {
-            AccumulatorStorage::Wide(entries) => {
-                let (parents, children) = entries.split_at_mut(ply + 1);
-                let child = &mut children[0];
-                child.update_from_parent(&parents[ply], from, to, captured, network);
-                if let Some((from, to)) = rook {
-                    child.sub_feature(from.0, from.1, network);
-                    child.add_feature(to.0, to.1, network);
-                }
-            }
-            AccumulatorStorage::Compact(entries) => {
-                let (parents, children) = entries.split_at_mut(ply + 1);
-                let child = &mut children[0];
-                child.update_from_parent(&parents[ply], from, to, captured, network);
-                if let Some((from, to)) = rook {
-                    child.relocate_feature(from, to, network);
-                }
-            }
+        let (parents, children) = entries.split_at_mut(ply + 1);
+        let child = &mut children[0];
+        child.update_from_parent(&parents[ply], from, to, captured, network);
+        if let Some((from, to)) = rook {
+            child.sub_feature(from.0, from.1, network);
+            child.add_feature(to.0, to.1, network);
         }
     }
 
     #[inline]
     fn evaluate_accumulator(
-        &self,
-        stack: &AccumulatorStack,
+        board: &Board,
+        stack: &mut AccumulatorStack,
         ply: usize,
         network: &NnueNetwork,
     ) -> i32 {
-        let acc = match &stack.storage {
-            AccumulatorStorage::Wide(entries) => &entries[ply],
-            AccumulatorStorage::Compact(entries) => {
-                return network.evaluate_compact(&entries[ply], self.board.white_to_move);
+        let acc = match &mut stack.storage {
+            AccumulatorStorage::Bucketed(entries) => {
+                let network = network
+                    .bucketed
+                    .as_deref()
+                    .expect("bucketed stack has its network");
+                return entries.evaluate(
+                    network,
+                    ply,
+                    &board.pieces,
+                    board.all_occupied.popcount(),
+                    board.white_to_move,
+                );
             }
+            AccumulatorStorage::Wide(entries) => &entries[ply],
         };
         let evaluate = |acc| {
-            network.evaluate_with_bounded_output(
-                acc,
-                self.board.white_to_move,
-                stack.output_fits_i32,
-            )
+            network.evaluate_with_bounded_output(acc, board.white_to_move, stack.output_fits_i32)
         };
         if network.supports_tactical_features() {
             let mut acc = acc.clone();
-            self.board.add_nnue_dynamic_features(&mut acc, network);
+            board.add_nnue_dynamic_features(&mut acc, network);
             evaluate(&acc)
         } else {
             evaluate(acc)
@@ -286,51 +297,79 @@ impl SimpleSearchContext<'_> {
     }
 }
 
-#[cfg(all(test, feature = "embedded_nnue"))]
-mod tests {
+#[cfg(test)]
+mod bucketed_tests {
+    use super::{accumulator_stacks, Board, NnueNetwork, SearchState};
+    use crate::board::nnue::bucketed::tests::random_network;
+    use rand::rngs::StdRng;
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    /// Walk random lines, backing up and evaluating only some plies.
     #[test]
-    fn compact_search_accumulators_match_wide_rebuilds() {
-        use super::{accumulator_stacks, AccumulatorStorage, Board, NnueNetwork, SearchState};
-        use std::sync::atomic::AtomicBool;
-
-        let mut state = SearchState::for_play(1);
-        let shared = NnueNetwork::shared_embedded();
-        assert!(shared.supports_compact_accumulator());
-        assert!(!NnueNetwork::from_embedded().supports_compact_accumulator());
-
+    fn lazy_bucketed_accumulators_match_rebuilds() {
+        let network = Arc::new(NnueNetwork::from_bytes(&random_network(4)).unwrap());
+        let mut state = SearchState::new(1);
+        state.tables.nnue = Some(network.clone());
+        state.static_eval_options.nnue_pure = true;
+        let mut rng = StdRng::seed_from_u64(11);
         for fen in [
-            Board::default().to_fen(),
-            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1".to_owned(),
-            "7k/8/8/3pP3/8/8/8/K7 w - d6 0 1".to_owned(),
-            "r6k/1P6/8/8/8/8/8/K7 w - - 0 1".to_owned(),
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 1",
+            "8/2P1k3/8/3pP3/8/4K3/1p6/8 w - d6 0 1",
+            "4k3/8/8/8/3Kq3/8/8/1R6 b - - 0 1",
         ] {
-            let mut board = Board::from_fen(&fen);
-            let (main, static_eval) = accumulator_stacks(&mut state);
-            let stop = AtomicBool::new(false);
-            let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
-            ctx.acc_stack = main;
-            ctx.static_acc_stack = static_eval;
-            ctx.init_accumulator(0);
-
-            for mv in ctx.board.generate_moves() {
-                let (_, piece) = ctx.board.piece_at(mv.from()).unwrap();
-                let undo = ctx.board.make_search_move(mv);
-                ctx.update_accumulator_for_move(0, mv, piece, undo.captured_piece_info);
-                let AccumulatorStorage::Compact(entries) = &ctx.acc_stack.storage else {
-                    panic!("expected embedded network to use compact storage");
-                };
-                let wide = ctx.board.nnue_accumulator(&shared);
-                assert!(entries[1].matches_wide(&wide), "{fen} {mv}");
-                assert_eq!(
-                    shared.evaluate_compact(&entries[1], ctx.board.white_to_move),
-                    shared.evaluate(&wide, ctx.board.white_to_move),
-                    "{fen} {mv}"
-                );
-                ctx.board.unmake_move(mv, undo);
+            for _ in 0..40 {
+                let mut board = Board::from_fen(fen);
+                let (main, fixed) = accumulator_stacks(&mut state);
+                let stop = AtomicBool::new(false);
+                let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
+                ctx.acc_stack = main;
+                ctx.static_acc_stack = fixed;
+                ctx.init_accumulator(0);
+                let mut played = Vec::new();
+                for _ in 0..80 {
+                    let moves = ctx.board.generate_moves();
+                    if played.len() > 30
+                        || moves.is_empty()
+                        || (rng.gen_bool(0.3) && !played.is_empty())
+                    {
+                        let Some((mv, undo)) = played.pop() else {
+                            break;
+                        };
+                        ctx.board.unmake_move(mv, undo);
+                    } else {
+                        let mv = *moves.iter().collect::<Vec<_>>().choose(&mut rng).unwrap();
+                        let undo = ctx.board.make_search_move(*mv);
+                        let ply = played.len();
+                        ctx.update_accumulator_for_move(
+                            ply,
+                            *mv,
+                            undo.moving_piece,
+                            undo.captured_piece_info,
+                        );
+                        played.push((*mv, undo));
+                    }
+                    if rng.gen_bool(0.5) {
+                        let expected = ctx.board.evaluate_nnue(&network);
+                        assert_eq!(
+                            ctx.evaluate_main(played.len()),
+                            expected.clamp(-27999, 27999),
+                            "{fen}"
+                        );
+                    }
+                }
+                let main =
+                    std::mem::replace(&mut ctx.acc_stack, super::AccumulatorStack::new(0, None));
+                state.accumulator_storage = [main.storage, super::AccumulatorStorage::default()];
             }
         }
     }
+}
 
+#[cfg(all(test, feature = "embedded_nnue"))]
+mod tests {
     #[test]
     fn accumulator_slots_follow_the_active_evaluator() {
         use super::{accumulator_slots, SearchState, MAX_PLY};

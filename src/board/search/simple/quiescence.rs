@@ -4,6 +4,7 @@ use super::super::MATE_SCORE;
 use super::SimpleSearchContext;
 use crate::board::draw::FIFTY_MOVE_RULE_HALFMOVES;
 use crate::board::{Move, MoveList, Piece, ScoredMoveList, EMPTY_MOVE};
+use crate::tt::BoundType;
 
 /// Delta pruning safety margin (centipawns)
 const DELTA_MARGIN: i32 = 200;
@@ -114,6 +115,7 @@ impl SimpleSearchContext<'_> {
         self.quiesce_checked(alpha, beta, ply, qdepth, None)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn quiesce_checked(
         &mut self,
         mut alpha: i32,
@@ -150,6 +152,16 @@ impl SimpleSearchContext<'_> {
         if ply >= crate::board::MAX_PLY || (qdepth >= depth_limit && !claim_next_move) {
             return self.score_at_search_limit(ply);
         }
+
+        let original_alpha = alpha;
+        let is_pv = beta > alpha + 1;
+        let tt = self.probe_tt(0, alpha, beta, ply, is_pv, false);
+        if let Some(score) = tt.cutoff.filter(|_| !is_pv) {
+            self.state.stats.tt_hits = self.state.stats.tt_hits.saturating_add(1);
+            return score;
+        }
+        // Never displace a full-width result for the same position.
+        let store_allowed = tt.depth == 0 && tt.best_move == EMPTY_MOVE;
 
         // At the fifty-move boundary, quiet moves can force a draw,
         // deliver mate before the claim, or reset the clock with a pawn.
@@ -189,6 +201,7 @@ impl SimpleSearchContext<'_> {
         }
 
         self.order_quiescence_moves(&mut moves);
+        let mut best_move = None;
         for &m in &moves {
             if self.should_stop() {
                 // `best_score` is negative infinity while in check. Returning
@@ -227,16 +240,28 @@ impl SimpleSearchContext<'_> {
             self.board.unmake_move(m, info);
 
             if score >= beta {
+                if store_allowed && !self.should_stop() {
+                    self.store_quiescence(score, BoundType::LowerBound, Some(m), ply);
+                }
                 return score;
             }
             if score > alpha {
                 alpha = score;
+                best_move = Some(m);
             }
             if score > best_score {
                 best_score = score;
             }
         }
 
+        if store_allowed && !self.should_stop() {
+            let bound = if best_score > original_alpha {
+                BoundType::Exact
+            } else {
+                BoundType::UpperBound
+            };
+            self.store_quiescence(best_score, bound, best_move, ply);
+        }
         best_score
     }
 }

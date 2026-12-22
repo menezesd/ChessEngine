@@ -5,8 +5,10 @@
 //! - Vectorizable inference with exact accumulators
 //! - `SCReLU` activation function
 //!
-//! Architecture: (768 -> 256) x 2 perspectives -> 1
+//! Architecture: king-mirrored (768 -> 256) x 2 perspectives -> 8 output
+//! buckets (`bucketed`). Flat (768 -> 256) x 2 -> 1 files still load (`network`).
 
+pub mod bucketed;
 pub mod network;
 pub mod simd;
 

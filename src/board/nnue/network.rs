@@ -5,6 +5,7 @@
 //! - Incremental updates for efficiency
 //! - `SCReLU` activation
 
+use super::bucketed::{BucketedNetwork, BUCKETED_VERSION};
 use super::simd;
 use super::{QA, QB, SCALE};
 use std::fs::File;
@@ -137,74 +138,6 @@ impl NnueAccumulator {
     }
 }
 
-#[derive(Clone)]
-pub(in crate::board) struct CompactAccumulator {
-    white: [i16; HIDDEN_SIZE],
-    black: [i16; HIDDEN_SIZE],
-}
-
-impl CompactAccumulator {
-    pub(in crate::board) fn from_wide(wide: &NnueAccumulator) -> Self {
-        let narrow = |value| {
-            debug_assert!(i16::try_from(value).is_ok());
-            value as i16
-        };
-        Self {
-            white: wide.white.map(narrow),
-            black: wide.black.map(narrow),
-        }
-    }
-
-    pub(in crate::board) fn update_from_parent(
-        &mut self,
-        parent: &Self,
-        from: (usize, usize),
-        to: (usize, usize),
-        captured: Option<(usize, usize)>,
-        network: &NnueNetwork,
-    ) {
-        let weights = &network.feature_weights;
-        simd::move_compact_weights(
-            &parent.white,
-            &mut self.white,
-            &weights[to.0],
-            &weights[from.0],
-            captured.map(|(white, _)| &weights[white]),
-        );
-        simd::move_compact_weights(
-            &parent.black,
-            &mut self.black,
-            &weights[to.1],
-            &weights[from.1],
-            captured.map(|(_, black)| &weights[black]),
-        );
-    }
-
-    pub(in crate::board) fn relocate_feature(
-        &mut self,
-        from: (usize, usize),
-        to: (usize, usize),
-        network: &NnueNetwork,
-    ) {
-        let weights = &network.feature_weights;
-        for (acc, from, to) in [
-            (&mut self.white, from.0, to.0),
-            (&mut self.black, from.1, to.1),
-        ] {
-            for (index, lane) in acc.iter_mut().enumerate() {
-                *lane = lane
-                    .wrapping_add(weights[to][index])
-                    .wrapping_sub(weights[from][index]);
-            }
-        }
-    }
-
-    #[cfg(all(test, feature = "embedded_nnue"))]
-    pub(in crate::board) fn matches_wide(&self, wide: &NnueAccumulator) -> bool {
-        self.white.map(i32::from) == wide.white && self.black.map(i32::from) == wide.black
-    }
-}
-
 /// NNUE network weights
 pub struct NnueNetwork {
     /// Number of input features this network was trained with.
@@ -220,6 +153,8 @@ pub struct NnueNetwork {
     pub output_weights_black: [i16; HIDDEN_SIZE],
     /// Output bias
     pub output_bias: i16,
+    /// A king-bucketed network, which replaces every weight above.
+    pub(in crate::board) bucketed: Option<Box<BucketedNetwork>>,
 }
 
 impl NnueNetwork {
@@ -287,6 +222,20 @@ impl NnueNetwork {
             value
         }
 
+        if data.starts_with(NETWORK_MAGIC)
+            && data.get(8..12) == Some(&BUCKETED_VERSION.to_le_bytes()[..])
+        {
+            return Ok(Self {
+                input_size: BASE_INPUT_SIZE,
+                feature_weights: Vec::new(),
+                feature_bias: [0; HIDDEN_SIZE],
+                output_weights_white: [0; HIDDEN_SIZE],
+                output_weights_black: [0; HIDDEN_SIZE],
+                output_bias: 0,
+                bucketed: Some(Box::new(BucketedNetwork::from_bytes(data)?)),
+            });
+        }
+
         let (payload, input_size) = Self::parse_payload(data)?;
         let mut offset = 0;
 
@@ -326,6 +275,7 @@ impl NnueNetwork {
             output_weights_white,
             output_weights_black,
             output_bias,
+            bucketed: None,
         })
     }
 
@@ -386,23 +336,6 @@ impl NnueNetwork {
         };
 
         self.scale_output(us_output, them_output)
-    }
-
-    #[inline]
-    pub(in crate::board) fn evaluate_compact(
-        &self,
-        acc: &CompactAccumulator,
-        white_to_move: bool,
-    ) -> i32 {
-        let (us, them) = if white_to_move {
-            (&acc.white, &acc.black)
-        } else {
-            (&acc.black, &acc.white)
-        };
-        self.scale_output(
-            i64::from(simd::screlu_dot_compact(us, &self.output_weights_white)),
-            i64::from(simd::screlu_dot_compact(them, &self.output_weights_black)),
-        )
     }
 
     #[inline]
@@ -527,34 +460,6 @@ impl NnueNetwork {
     pub(crate) fn shared_embedded() -> std::sync::Arc<Self> {
         let network = EMBEDDED_SHARED.get_or_init(|| std::sync::Arc::new(Self::from_embedded()));
         std::sync::Arc::clone(network)
-    }
-
-    pub(in crate::board) fn supports_compact_accumulator(&self) -> bool {
-        static EMBEDDED_FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        EMBEDDED_SHARED.get().is_some_and(|network| {
-            std::ptr::eq(self, network.as_ref())
-                && *EMBEDDED_FITS.get_or_init(|| self.compact_weights_fit())
-        })
-    }
-
-    fn compact_weights_fit(&self) -> bool {
-        if self.input_size != BASE_INPUT_SIZE || !self.output_fits_i32() {
-            return false;
-        }
-        let mut min = self.feature_bias.map(i32::from);
-        let mut max = min;
-        // Each piece-square feature can be active at most once per
-        // perspective. Include every row to bound all subsets, even those
-        // that cannot occur on a legal board.
-        for weights in &self.feature_weights {
-            for (hidden, &weight) in weights.iter().enumerate() {
-                min[hidden] += i32::from(weight.min(0));
-                max[hidden] += i32::from(weight.max(0));
-            }
-        }
-        min.into_iter()
-            .chain(max)
-            .all(|sum| i16::try_from(sum).is_ok())
     }
 }
 

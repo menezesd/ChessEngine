@@ -528,6 +528,9 @@ impl Board {
     /// Returns score in centipawns from side-to-move perspective.
     #[must_use]
     pub fn evaluate_nnue(&self, network: &super::nnue::NnueNetwork) -> i32 {
+        if let Some(network) = &network.bucketed {
+            return network.evaluate_fresh(&self.pieces, self.white_to_move);
+        }
         let mut acc = self.nnue_accumulator(network);
         self.add_nnue_dynamic_features(&mut acc, network);
 

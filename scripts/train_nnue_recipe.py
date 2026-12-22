@@ -28,7 +28,7 @@ def main() -> None:
     parser.add_argument("--name", required=True)
     parser.add_argument("--base-data", default="data/elite_ccrl_sf_d10_5m.txt")
     parser.add_argument("--deep-data", default="data/elite_ccrl_sf_d14_100k.txt")
-    parser.add_argument("--init-nnue", default="src/board/nnue/nets/default.nnue")
+    parser.add_argument("--init-nnue", default="src/board/nnue/nets/flat_v1.nnue")
     parser.add_argument("--engine", default="./target/release/chess_engine")
     parser.add_argument("--sample-base", type=int, default=200_000)
     parser.add_argument("--sample-deep", type=int, default=50_000)

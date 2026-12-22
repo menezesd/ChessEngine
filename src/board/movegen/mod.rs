@@ -202,6 +202,11 @@ impl Board {
         self.count_legal_moves_up_to(2, super::EMPTY_MOVE) == 2
     }
 
+    /// Whether the side to move has at least `count` legal moves.
+    pub(crate) fn has_legal_moves(&self, count: usize) -> bool {
+        self.count_legal_moves_up_to(count, super::EMPTY_MOVE) >= count
+    }
+
     /// Return whether the side to move has exactly one legal reply.
     pub(crate) fn has_single_legal_move(&self) -> bool {
         self.count_legal_moves_up_to(2, super::EMPTY_MOVE) == 1

@@ -5,7 +5,7 @@ use crate::tt::TranspositionTable;
 
 use super::constants::SCORE_SAFE_MAX;
 use super::{SearchParams, SearchTables, DEFAULT_TT_MB};
-use crate::board::nnue::network::CompactAccumulator;
+use crate::board::nnue::bucketed::BucketedStack;
 use crate::board::nnue::{NnueAccumulator, NnueNetwork};
 use crate::board::{Board, Move};
 use crate::eval_math::{blended_eval, scaled_eval};
@@ -84,7 +84,7 @@ pub struct SearchState {
 
 pub(super) enum AccumulatorStorage {
     Wide(Box<[NnueAccumulator]>),
-    Compact(Box<[CompactAccumulator]>),
+    Bucketed(BucketedStack),
 }
 
 impl Default for AccumulatorStorage {

@@ -249,21 +249,24 @@ fn uci_rook_defense_preserves_syzygy_draws_under_node_limit() {
 
 #[test]
 fn uci_interrupted_iteration_can_return_a_verified_root_move() {
+    // Depth 1 prefers another move here, and the budget ends during depth 2.
+    // The network is off so that retraining it does not move the budget.
     let mut uci = UciHarness::spawn();
     uci.write(
         "setoption name Hash value 16\n\
-         position fen 2r2rk1/1p3p1p/p3b1pP/8/3RQ3/qP3P2/P1P3P1/1K3B1R b - - 0 1\n\
-         go nodes 900\n",
+         setoption name UseNNUE value false\n\
+         position fen r6k/p1Q4p/2p1b1rq/4p3/B3P3/4P3/PPP3P1/4RRK1 b - - 0 1\n\
+         go nodes 1200\n",
     );
     let (output, bestmove) = uci.read_until_bestmove();
     uci.send_quit_and_wait();
 
-    assert_eq!(bestmove_uci(&bestmove), "e6f5");
+    assert_eq!(bestmove_uci(&bestmove), "g6g2");
     assert!(output
         .lines()
         .filter(|line| line.starts_with("info depth 1 "))
         .filter_map(|line| line.split_once(" pv "))
-        .any(|(_, pv)| pv.split_whitespace().next().is_some_and(|mv| mv != "e6f5")));
+        .any(|(_, pv)| pv.split_whitespace().next().is_some_and(|mv| mv != "g6g2")));
     assert!(!output.lines().any(|line| line.starts_with("info depth 2 ")));
 }
 

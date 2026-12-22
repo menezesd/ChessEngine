@@ -51,6 +51,8 @@ const SOFT_OVERRUN_FACTOR: u64 = 2;
 /// extensions stack up on the same line. Quiescence still searches evasions.
 const MAX_EXTENSION_PLIES: u32 = 10;
 const PV_EXTENSION_PLIES: u32 = 12;
+/// Legal opponent moves above which a quiet move is assumed to leave a choice.
+const MOBILE_OPPONENT_MOVES: usize = 8;
 /// Search context for a single search
 pub struct SimpleSearchContext<'a> {
     pub board: &'a mut Board,
@@ -396,6 +398,9 @@ impl SimpleSearchContext<'_> {
         let mut quiets_tried: [Move; 64] = [EMPTY_MOVE; 64];
         let mut quiets_count = 0usize;
 
+        // Whether the opponent has replies to spare, found when first needed.
+        let mut opponent_mobile: Option<bool> = None;
+
         // Use partial sorting: pick best remaining move each iteration
         // This avoids sorting moves we never try due to early cutoffs
         let mut i = 0;
@@ -425,6 +430,39 @@ impl SimpleSearchContext<'_> {
                 .expect("legal move has a mover");
             // A quiet non-pawn move can keep the fifty-move draw reachable.
             let preserves_draw_clock = draw_in_range && is_quiet && moving_piece != Piece::Pawn;
+
+            // Skip a hopeless quiet move before making it. An opponent short
+            // of replies takes the slower path below, which keeps moves that
+            // stalemate or leave a single reply.
+            if is_quiet
+                && !preserves_draw_clock
+                && !m.is_castling()
+                && moves_tried > 0
+                && self.should_prune_quiet(
+                    &MoveContext {
+                        m,
+                        move_score,
+                        is_quiet,
+                        gives_check: false,
+                        moving_piece,
+                        refutation: false,
+                    },
+                    node,
+                    depth,
+                    moves_tried + 1,
+                    alpha,
+                )
+                && *opponent_mobile.get_or_insert_with(|| {
+                    let undo = self.board.make_null_move();
+                    let mobile = self.board.has_legal_moves(MOBILE_OPPONENT_MOVES);
+                    self.board.unmake_null_move(undo);
+                    mobile
+                })
+                && !self.board.ordinary_move_gives_check(m, moving_piece)
+            {
+                moves_tried += 1;
+                continue;
+            }
 
             // Screen cheap candidates before making them. Verify the
             // exchange on the resulting board, where pins and defenders
@@ -639,14 +677,7 @@ impl SimpleSearchContext<'_> {
                                 && score.abs() < SCORE_NEAR_MATE
                                 && !(ply == 0 && self.root_moves_restricted)
                             {
-                                let pawn_hash = self.board.pawn_hash();
-                                self.state.tables.correction_history.update(
-                                    pawn_hash,
-                                    self.board.side_to_move(),
-                                    node.raw_eval,
-                                    score,
-                                    depth,
-                                );
+                                self.update_correction(node.raw_eval, score, depth);
                             }
                         }
                         return score;
@@ -697,14 +728,7 @@ impl SimpleSearchContext<'_> {
             && best_score < self.static_eval[ply]
             && best_score.abs() < SCORE_NEAR_MATE
         {
-            let pawn_hash = self.board.pawn_hash();
-            self.state.tables.correction_history.update(
-                pawn_hash,
-                self.board.side_to_move(),
-                node.raw_eval,
-                best_score,
-                depth,
-            );
+            self.update_correction(node.raw_eval, best_score, depth);
         }
 
         // Update correction history for exact bounds (when we have reliable score vs static eval)
@@ -715,17 +739,29 @@ impl SimpleSearchContext<'_> {
             && !(ply == 0 && self.root_moves_restricted)
             && best_score.abs() < SCORE_NEAR_MATE
         {
-            let pawn_hash = self.board.pawn_hash();
-            self.state.tables.correction_history.update(
-                pawn_hash,
-                self.board.side_to_move(),
-                node.raw_eval,
-                best_score,
-                depth,
-            );
+            self.update_correction(node.raw_eval, best_score, depth);
         }
 
         best_score
+    }
+
+    /// Learned correction to the static evaluation of the current position.
+    fn eval_correction(&self) -> i32 {
+        self.state
+            .tables
+            .correction_history
+            .get(self.board.pawn_hash(), self.board.side_to_move())
+    }
+
+    /// Learn from the gap between a search score and the static evaluation.
+    fn update_correction(&mut self, raw_eval: i32, score: i32, depth: u32) {
+        self.state.tables.correction_history.update(
+            self.board.pawn_hash(),
+            self.board.side_to_move(),
+            raw_eval,
+            score,
+            depth,
+        );
     }
 
     /// Current `(elapsed, soft, hard)` time budget in milliseconds.
@@ -1279,12 +1315,7 @@ impl SimpleSearchContext<'_> {
         let eval = if in_check {
             raw_eval
         } else {
-            let pawn_hash = self.board.pawn_hash();
-            let correction = self
-                .state
-                .tables
-                .correction_history
-                .get(pawn_hash, self.board.side_to_move());
+            let correction = self.eval_correction();
             (raw_eval + correction).clamp(-SCORE_SAFE_MAX, SCORE_SAFE_MAX)
         };
 
@@ -1307,7 +1338,22 @@ impl SimpleSearchContext<'_> {
         // ========================================================================
 
         if !is_pv && !in_check && !excluded_move_active {
-            if let Some(score) = self.prune_before_move_loop(depth, beta, eval, &node, allow_null) {
+            // A searched bound on the right side of the static eval is a
+            // better estimate of this node.
+            let mut prune_eval = eval;
+            if tt.depth > 0 && tt.score.abs() < SCORE_NEAR_MATE {
+                let usable = match tt.bound {
+                    BoundType::Exact => true,
+                    BoundType::LowerBound => tt.score > eval,
+                    BoundType::UpperBound => tt.score < eval,
+                };
+                if usable {
+                    prune_eval = tt.score;
+                }
+            }
+            if let Some(score) =
+                self.prune_before_move_loop(depth, beta, prune_eval, &node, allow_null)
+            {
                 // The pruning routine already established multiple legal moves.
                 return score;
             }
@@ -1386,14 +1432,7 @@ impl SimpleSearchContext<'_> {
                     && result.score > eval
                     && result.score.abs() < SCORE_NEAR_MATE
                 {
-                    let pawn_hash = self.board.pawn_hash();
-                    self.state.tables.correction_history.update(
-                        pawn_hash,
-                        self.board.side_to_move(),
-                        raw_eval,
-                        result.score,
-                        depth,
-                    );
+                    self.update_correction(raw_eval, result.score, depth);
                 }
                 return result.score;
             }
@@ -1716,6 +1755,7 @@ mod evaluation_tests {
             output_weights_white: [0; HIDDEN_SIZE],
             output_weights_black: [0; HIDDEN_SIZE],
             output_bias: 0,
+            bucketed: None,
         });
         for fen in [
             "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
@@ -1778,6 +1818,7 @@ mod evaluation_tests {
                 output_weights_white: [(sign * QB) as i16; HIDDEN_SIZE],
                 output_weights_black: [(sign * QB) as i16; HIDDEN_SIZE],
                 output_bias: 0,
+                bucketed: None,
             });
             for static_network in [false, true] {
                 let mut board = Board::new();
@@ -1882,8 +1923,9 @@ mod evaluation_tests {
         let mut state = SearchState::new(1);
         state.params_mut().iir_min_depth = 4;
         let mut ctx = super::test_context(&mut board, &mut state, &stop);
+        let eval = ctx.evaluate_static(2);
         assert!(ctx
-            .try_reverse_futility_pruning(4, 1, ctx.evaluate_static(2), false, 2)
+            .try_reverse_futility_pruning(4, 1, eval, false, 2)
             .is_some());
         let score = ctx.alphabeta(4, 0, 1, false, 2, EMPTY_MOVE);
         assert_eq!(score, 0);
@@ -2104,7 +2146,7 @@ mod evaluation_tests {
             "test position must distinguish HCE modes"
         );
         let stop = AtomicBool::new(false);
-        let ctx = super::test_context(&mut board, &mut state, &stop);
+        let mut ctx = super::test_context(&mut board, &mut state, &stop);
 
         assert_eq!(ctx.evaluate_static(0), expected);
         assert_eq!(ctx.state.evaluate_static_position(ctx.board), expected);
@@ -2122,14 +2164,17 @@ mod evaluation_tests {
         state.nnue_hce_blend = 75;
         state.nnue_static_blend = 35;
         let stop = AtomicBool::new(false);
+        let (main, _) = super::evaluation::accumulator_stacks(&mut state);
         let mut ctx = super::test_context(&mut board, &mut state, &stop);
 
+        ctx.acc_stack = main;
         ctx.init_accumulator(0);
         assert_eq!(
             ctx.evaluate_static(0),
             ctx.state.evaluate_static_position(ctx.board)
         );
         ctx.state.tables.static_nnue = Some(network);
+        (ctx.acc_stack, ctx.static_acc_stack) = super::evaluation::accumulator_stacks(ctx.state);
         ctx.init_accumulator(0);
         assert_eq!(
             ctx.evaluate_static(0),
