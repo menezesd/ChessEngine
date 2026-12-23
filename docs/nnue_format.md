@@ -23,14 +23,23 @@ Two limits allow 16-bit inference, and the loader rejects files that break them:
 output weights stay within +/-127, and no legal placement of one piece per
 square can push an accumulator lane outside `i16`.
 
-The embedded network is 256 wide with one king bucket and eight output buckets.
-To train one, pack positions and run the trainer:
+The embedded network is 512 wide with one king bucket and eight output buckets.
+It was trained for 14 epochs on 258,369,369 packed records from two Lichess
+evaluation datasets and a depth-14 dataset. The trainer reserved the last
+100,000 records of each input file for validation. The default
+`NnueHceBlend` remains 70.
+
+To train the same architecture on a Lichess evaluation dump, run
 
 ```sh
 zstd -dc lichess_db_eval.jsonl.zst | \
   cargo run --release --example pack_positions -- lichess 3000 > li.bin
-python3 scripts/train_nnue_buckets.py li.bin --hidden 256 --king-buckets 1 --out new.nnue
+python3 scripts/train_nnue_buckets.py li.bin --hidden 512 --king-buckets 1 --epochs 14 --out new.nnue
 ```
+
+For multiple packed files, list them together before the options. The embedded
+training run used `li.bin li2.bin d14.bin` in that order with the trainer's
+default batch size of 16,384 and seed of 1.
 
 After replacing the network, sweep `NnueHceBlend` again before judging it.
 

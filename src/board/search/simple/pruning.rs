@@ -168,6 +168,24 @@ impl SimpleSearchContext<'_> {
             return None;
         }
 
+        // Razor shallow fail-lows only after checking for a tactical recovery.
+        // Keep forced replies and the first two plies in the full search.
+        // A root sacrifice can leave a quiet mate after the reply.
+        // Preserve tactical extensions and avoid sparse endings where
+        // a quiet threat can force mate against a side with little material.
+        if depth <= 3
+            && node.ply + depth as usize <= self.initial_depth as usize
+            && node.ply > 2
+            && eval + 180 + 80 * ((depth * depth) as i32) < beta
+            && self.board.eval.phase.iter().all(|&phase| phase >= 2)
+            && self.board.has_multiple_legal_moves()
+        {
+            let score = self.quiesce_checked(beta - 1, beta, node.ply, 0, Some(false));
+            if score < beta && score.abs() < SCORE_NEAR_MATE {
+                return Some(score);
+            }
+        }
+
         let reverse_futility =
             self.try_reverse_futility_pruning(depth, beta, eval, node.improving, node.ply);
         let null_candidate = allow_null
@@ -217,14 +235,9 @@ mod tests {
         assert_eq!(null_move_reduction(4, 9), 7);
     }
 
-    #[test]
-    fn probcut_returns_a_bound_instead_of_a_mate_distance() {
-        let mut board = Board::from_fen("7k/5K1p/6p1/4N3/8/8/8/7R w - - 0 1");
-        let mut state = SearchState::new(1);
-        let stop = AtomicBool::new(false);
-        let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
-        let node = NodeContext {
-            ply: 2,
+    fn quiet_node() -> NodeContext {
+        NodeContext {
+            ply: 3,
             raw_eval: 0,
             is_pv: false,
             in_check: false,
@@ -234,7 +247,53 @@ mod tests {
             singular_extension: 0,
             tt_reduction: 0,
             cut_node: false,
-        };
+        }
+    }
+
+    #[test]
+    fn razoring_requires_a_shallow_non_root_fail_low() {
+        let mut board = Board::new();
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
+        let mut node = quiet_node();
+        ctx.initial_depth = 5;
+        assert_eq!(ctx.prune_before_move_loop(3, 2000, 0, &node, false), None);
+        ctx.initial_depth = 6;
+        assert_eq!(ctx.prune_before_move_loop(4, 2000, 0, &node, false), None);
+        node.ply = 1;
+        assert_eq!(ctx.prune_before_move_loop(3, 2000, 0, &node, false), None);
+        node.ply = 2;
+        assert_eq!(ctx.prune_before_move_loop(3, 2000, 0, &node, false), None);
+        node.ply = 3;
+        assert_eq!(ctx.nodes, 0);
+        let score = ctx.prune_before_move_loop(3, 2000, 0, &node, false);
+        assert!(score.is_some_and(|s| s < 2000));
+        assert!(ctx.nodes > 0);
+    }
+
+    #[test]
+    fn razoring_preserves_a_winning_capture() {
+        // The loose queen on d5 makes the static deficit temporary.
+        let mut board = Board::from_fen("4k3/8/8/3q4/4P3/8/8/4K2R w - - 0 1");
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
+        ctx.initial_depth = 4;
+        assert_eq!(
+            ctx.prune_before_move_loop(1, 0, -400, &quiet_node(), false),
+            None
+        );
+        assert!(ctx.nodes > 1);
+    }
+
+    #[test]
+    fn probcut_returns_a_bound_instead_of_a_mate_distance() {
+        let mut board = Board::from_fen("7k/5K1p/6p1/4N3/8/8/8/7R w - - 0 1");
+        let mut state = SearchState::new(1);
+        let stop = AtomicBool::new(false);
+        let mut ctx = super::super::test_context(&mut board, &mut state, &stop);
+        let node = quiet_node();
         assert_eq!(ctx.try_probcut(8, 5_000, &node), Some(5_350));
     }
 }

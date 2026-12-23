@@ -17,7 +17,7 @@ const FEATURES: usize = 768;
 const MAX_HIDDEN: usize = 2048;
 /// Keeps `activation * weight` inside i16.
 const OUTPUT_WEIGHT_LIMIT: i16 = 127;
-/// Lanes summed in i32 before widening; 64 * 255 * 255 * 127 fits.
+/// Block size for accumulator updates and network width alignment.
 const SUM_LANES: usize = 64;
 
 type Pieces = [[Bitboard; 6]; 2];
@@ -276,23 +276,24 @@ fn combine<const N: usize>(out: &mut [i16], rows: [&[i16]; N], f: impl Fn([i16; 
 /// `sum(clamp(lane)^2 * weight)`, multiplying the weight first to stay in i16.
 #[inline]
 fn activated_dot(lanes: &[i16], weights: &[i16]) -> i64 {
-    lanes
-        .as_chunks::<SUM_LANES>()
+    // Keep independent partial sums across blocks so the vectorized loop
+    // only needs a horizontal reduction at the end. Each lane receives at
+    // most 2048 / 32 terms of magnitude 255 * 255 * 127, which fits i32.
+    const LANES: usize = 32;
+    const _: () = assert!(SUM_LANES.is_multiple_of(LANES) && MAX_HIDDEN / LANES <= 64);
+    let mut sums = [0i32; LANES];
+    for (block, weights) in lanes
+        .as_chunks::<LANES>()
         .0
         .iter()
-        .zip(weights.as_chunks::<SUM_LANES>().0)
-        .map(|(lanes, weights)| {
-            let sum: i32 = lanes
-                .iter()
-                .zip(weights)
-                .map(|(&lane, &w)| {
-                    let v = lane.clamp(0, QA as i16);
-                    i32::from(v.wrapping_mul(w)) * i32::from(v)
-                })
-                .sum();
-            i64::from(sum)
-        })
-        .sum()
+        .zip(weights.as_chunks::<LANES>().0)
+    {
+        for i in 0..LANES {
+            let v = block[i].clamp(0, QA as i16);
+            sums[i] += i32::from(v.wrapping_mul(weights[i])) * i32::from(v);
+        }
+    }
+    sums.into_iter().map(i64::from).sum()
 }
 
 impl BucketedStack {
@@ -554,6 +555,12 @@ pub(in crate::board) mod tests {
 
     #[test]
     fn activated_dot_matches_wide_arithmetic() {
+        for w in [-127i16, 127] {
+            assert_eq!(
+                activated_dot(&[255; MAX_HIDDEN], &[w; MAX_HIDDEN]),
+                MAX_HIDDEN as i64 * 255 * 255 * i64::from(w)
+            );
+        }
         let mut rng = StdRng::seed_from_u64(3);
         let lanes: Vec<i16> = (0..256).map(|_| rng.gen_range(-600..=600)).collect();
         for weights in [

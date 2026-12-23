@@ -82,18 +82,11 @@ impl SimpleSearchContext<'_> {
         exchange < see_threshold
     }
 
-    fn order_quiescence_moves(&self, moves: &mut MoveList) {
+    fn order_quiescence_moves(&self, moves: &mut MoveList, tt_move: Move) {
         if moves.len() <= 3 {
             return;
         }
 
-        let tt_move = self
-            .state
-            .tables
-            .tt
-            .probe(self.board.hash)
-            .and_then(|e| e.best_move())
-            .unwrap_or(EMPTY_MOVE);
         let mut sorted_moves = ScoredMoveList::new();
         for m in moves.iter() {
             let score = if *m == tt_move {
@@ -200,7 +193,7 @@ impl SimpleSearchContext<'_> {
             };
         }
 
-        self.order_quiescence_moves(&mut moves);
+        self.order_quiescence_moves(&mut moves, tt.best_move);
         let mut best_move = None;
         for &m in &moves {
             if self.should_stop() {

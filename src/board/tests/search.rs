@@ -88,6 +88,15 @@ fn root_pvs_pruning_does_not_hide_forced_mate() {
 }
 
 #[test]
+fn razoring_keeps_a_mate_after_a_root_sacrifice() {
+    let mut board = Board::from_fen("4r1k1/p4p1p/b4Qp1/2BN4/3P4/6P1/q4PPK/8 w - - 0 1");
+    let mut state = SearchState::new(16);
+    let stop = AtomicBool::new(false);
+    let best = find_best_move(&mut board, &mut state, 4, &stop).unwrap();
+    assert_eq!(best.to_string(), "c5f8");
+}
+
+#[test]
 fn preloop_pruning_does_not_skip_forced_reply_extension() {
     // Bf6! forces ...gxf6, Kf8, ...f5, Nf7#.  Both Black moves are sole
     // legal replies.  Node-level RFP used to return before generating the
